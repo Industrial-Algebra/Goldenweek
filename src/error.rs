@@ -43,6 +43,30 @@ pub enum GraphicsError {
         /// What went wrong with the surface.
         message: String,
     },
+    /// A zunesha buffer import was rejected (wrong device, or no
+    /// backend). The buffer is returned UNCONSUMED — no adoption
+    /// happened and the caller retains it for their own disposition.
+    /// (Variant exists only under the `vulkan` feature, matching the
+    /// import API it serves.)
+    #[cfg(all(feature = "vulkan", not(target_os = "macos")))]
+    #[error("import_zunesha_buffer rejected: {message}")]
+    ImportRejected {
+        /// Why the import was rejected.
+        message: String,
+        /// The caller's buffer, returned unconsumed.
+        buffer: zunesha::Buffer,
+    },
+
+    #[error("swapchain recreation refused: {message}")]
+    /// A swapchain recreation was refused: the surface format changed (the
+    /// render pass and every compiled pipeline are bound to the old format —
+    /// drop the pipelines, recreate, recompile) or another precondition of
+    /// `VulkanBackend::recreate_swapchain` failed. (Link omitted: the
+    /// vulkan module exists only under the `vulkan` feature.)
+    RecreateRefused {
+        /// Why the recreation was refused.
+        message: String,
+    },
 
     /// Shader compilation failed.
     ///
@@ -93,6 +117,31 @@ pub enum GraphicsError {
     #[error("buffer creation failed: {message}")]
     BufferCreationFailed {
         /// The platform error message.
+        message: String,
+    },
+
+    /// Invalid argument supplied to a backend operation — M1.
+    ///
+    /// The descriptor/payload failed validation before any GPU work began
+    /// (e.g. an RGBA8 texture whose payload length is not `w * h * 4`).
+    #[error("invalid argument: {message}")]
+    InvalidArgument {
+        /// What was invalid.
+        message: String,
+    },
+
+    /// Texture (image, view, sampler, memory, or descriptor) creation
+    /// failed — M1.
+    #[error("texture creation failed: {message}")]
+    TextureCreate {
+        /// Driver/API detail.
+        message: String,
+    },
+
+    /// A texture upload (staging, copy, or its submission) failed — M1.
+    #[error("texture upload failed: {message}")]
+    TextureUpload {
+        /// Driver/API detail.
         message: String,
     },
 

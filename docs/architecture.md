@@ -48,7 +48,7 @@ surface deliberately omits:
 | **No `wgpu`** — raw FFI (Vulkan/`ash`, Metal/`objc`, `naga`) | Borsalino lineage: maximum auditability, no hidden translation layer. |
 | **No scene graph / materials** | Those belong to Miriami, the framework layer above. Goldenweek renders what it is given. |
 | **No async** | Synchronous, auditable frame loop at this layer. |
-| **No depth/blend/textures** (v0.1) | Clear + flat vertex rendering first; these come in later increments. |
+| **No stencil/textures** (v0.1) | Depth testing and color blending ship in this release (increment 6); stencil, sampled images, and MSAA remain later increments. |
 
 Full rationale in [ADR 0001](adr/0001-graphics-surface-and-scope.md).
 
@@ -67,11 +67,12 @@ From Goldenweek's side, this means:
 - Goldenweek refuses to initialise where the device has no graphics queue
   (`has_graphics() == false`) — the compute-only-hardware case (GB10 / DGX Spark).
 
-> **Current state:** Goldenweek is not yet wired to depend on Zunesha. The
-> scaffold defines its own `GpuBuffer` and an `init_for_surface` entry point over
-> an independent device stub (`NoBackendStub`). The "Step C" reshape — making
-> `GpuBuffer` wrap `zunesha::Buffer` and constructing the backend over a
-> `zunesha::Device` — is the next integration step.
+> **Current state:** wired since Step C (commit `89a7659`): `GpuBuffer` wraps a
+> `zunesha::Buffer` (zero-copy compute→render interop per ADR 0001) and
+> `VulkanBackend<'a>` is constructed over a *borrowed*
+> `zunesha::vulkan::VulkanDevice` — the borrow checker enforces that the device
+> outlives the backend. Headless test posture is decided in
+> [ADR 0002](adr/0002-headless-verification-and-device-pinning.md).
 
 ## Verification posture
 
@@ -104,7 +105,8 @@ of the public API.
 ## Hardware compatibility notes (headless testing)
 
 Empirically established on the development laptop (RTX 5080 + Intel ARL +
-llvmpipe), 2026-08-12:
+llvmpipe), 2026-08-12 — promoted to a decision record in
+[ADR 0002](adr/0002-headless-verification-and-device-pinning.md):
 
 | Driver | Headless surface caps | Swapchain | Verdict |
 |---|---|---|---|
@@ -153,4 +155,24 @@ frame's mid-recording command buffer is explicitly reset at the next
     clear, on the Intel ARL. The backend borrows the Zunesha device
     (`VulkanBackend<'a>` — borrow-checked lifetime, replacing the documented
     invariant), and implements the full `GraphicsBackend` trait.
+- ✅ **Increment 6** — depth + blending: the render pass carries a depth
+    attachment (format chosen D32 → D24S8 → D16 by support, depth image
+    always allocated — one depth-sized allocation, documented v0.1
+    simplification), and `PipelineConfig` grows `depth: Option<DepthState>`
+    (compare op + write, default `Less` + write) and `blend:
+    Option<BlendMode>` (additive factors, `BlendMode::alpha()` / `additive()` /
+    `multiply()` presets) — both `None` by default, so existing pipelines are
+    unchanged. Hardware-verified: a near triangle drawn *first* survives a
+    far triangle drawn second (depth), and a 0.5-alpha magenta triangle
+    composites to textbook unorm values over the gray clear (blend).
+- ✅ **Increment 7** — swapchain resize/recreate: `recreate_swapchain`
+    rebuilds the swapchain + depth buffer at a new extent while reusing the
+    render pass (pipelines survive); dropped-frame-safe (stale recording
+    discarded, outstanding acquire-semaphore signal drained); refused on
+    surface format change (`RecreateRefused`) since pipelines are
+    format-bound; failure semantics two-windowed at the required
+    `oldSwapchain` handoff (retires the old swapchain whether or not
+    creation succeeds — retired handles destroyed + cleared, replacement
+    built under `InitScratch` discipline); `TRANSFER_SRC` requested for
+    spec-valid readback with capability-tracked refusal where unsupported.
 - ⏳ Metal backend (raw `objc`) — mirroring Borsalino/Zunesha's backend split.

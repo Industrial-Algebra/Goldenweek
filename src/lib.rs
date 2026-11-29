@@ -31,10 +31,10 @@
 //!
 //! ## Backends
 //!
-//! | Feature  | Platform       | Status (v0.1)         |
-//! |----------|----------------|-----------------------|
-//! | `metal`  | macOS          | 🚧 Trait + stub only  |
-//! | `vulkan` | Linux, Windows | 🚧 Trait + stub only  |
+//! | Feature  | Platform       | Status (v0.1)                                          |
+//! |----------|----------------|--------------------------------------------------------|
+//! | `metal`  | macOS          | 🚧 pending Zunesha-Metal (substrate-first)              |
+//! | `vulkan` | Linux, Windows | ✅ swapchain · pipeline · draw · verified readback     |
 //!
 //! v0.1 ships the [`GraphicsBackend`] trait, the opaque handle types, and a
 //! [`NoBackendStub`] that returns [`GraphicsError::NoBackend`] for every
@@ -71,9 +71,12 @@ use std::ffi::c_void;
 /// Backends interpret the handle natively:
 ///
 /// - **Metal:** a `CAMetalLayer` pointer.
-/// - **Vulkan:** a `VkSurfaceKHR` plus the `VkInstance` that created it. The
-///   instance must be the one that owns the Zunesha device the backend is
-///   constructed over (the surface and device must share an instance).
+/// - **Vulkan:** a `VkSurfaceKHR`. It must belong to the same
+///   `VkInstance` as the Zunesha device the backend is constructed over
+///   (the surface and device must share an instance); the backend always
+///   derives the instance from the device, which is why the handle carries
+///   no instance of its own (the field was removed 2026-10-12 — it was
+///   documented-but-never-read surface area).
 ///
 /// # Safety
 ///
@@ -85,11 +88,9 @@ pub enum SurfaceHandle {
     /// macOS: a `CAMetalLayer` pointer.
     #[cfg(target_os = "macos")]
     MetalLayer(*mut c_void),
-    /// Linux / Windows: a Vulkan `VkSurfaceKHR` and its owning `VkInstance`.
+    /// Linux / Windows: a Vulkan `VkSurfaceKHR`.
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     VulkanSurface {
-        /// The `VkInstance` that created the surface.
-        instance: *mut c_void,
         /// The `VkSurfaceKHR` handle.
         surface: *mut c_void,
     },
@@ -123,6 +124,120 @@ pub enum CullMode {
     Front,
     /// Discard back-facing primitives.
     Back,
+}
+
+// ── Depth test ──────────────────────────────────────────────────────────
+
+/// Depth comparison function for the fixed-function depth test.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CompareOp {
+    /// Never passes.
+    Never,
+    /// Passes when the fragment's depth is less than the buffer (default).
+    #[default]
+    Less,
+    /// Passes on exact equality.
+    Equal,
+    /// Passes when less than or equal — the usual choice for overlapping
+    /// coplanar geometry.
+    LessEqual,
+    /// Passes when the fragment's depth is greater than the buffer.
+    Greater,
+    /// Passes when different.
+    NotEqual,
+    /// Passes when greater than or equal.
+    GreaterEqual,
+    /// Always passes (depth write still applies when enabled).
+    Always,
+}
+
+/// Fixed-function depth test / write state (v0.1 has no stencil).
+///
+/// Selected per pipeline via [`PipelineConfig::depth`]. The backend owns a
+/// depth buffer sized to the swapchain regardless — the attachment is part
+/// of the render pass — but fragments only consult it when a pipeline
+/// configures a `DepthState`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DepthState {
+    /// Comparison a fragment must pass to be written.
+    pub compare: CompareOp,
+    /// Whether passing fragments write their depth to the depth buffer.
+    pub write_enable: bool,
+}
+
+impl Default for DepthState {
+    /// The conventional depth setup: pass when nearer, and write.
+    fn default() -> Self {
+        Self {
+            compare: CompareOp::Less,
+            write_enable: true,
+        }
+    }
+}
+
+// ── Color blending ───────────────────────────────────────────────────────
+
+/// Factor a color channel is multiplied by before the blend addition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlendFactor {
+    /// `0` — drop the channel's contribution.
+    Zero,
+    /// `1` — use the value unchanged.
+    One,
+    /// The source alpha channel.
+    SrcAlpha,
+    /// `1 - src_alpha` — the classic transparency pairing with
+    /// [`SrcAlpha`](BlendFactor::SrcAlpha).
+    OneMinusSrcAlpha,
+    /// The source color channel itself (multiply blend).
+    SrcColor,
+    /// `1 - src_color`.
+    OneMinusSrcColor,
+    /// The destination color channel (multiplicative fade).
+    DstColor,
+    /// `1 - dst_color`.
+    OneMinusDstColor,
+}
+
+/// Fixed-function additive color blend for the single color target (v0.1:
+/// blend op `Add` only; the alpha channel uses the same factors).
+///
+/// Selected per pipeline via [`PipelineConfig::blend`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlendMode {
+    /// Factor applied to the incoming (source) fragment color.
+    pub src_factor: BlendFactor,
+    /// Factor applied to the existing (destination) color.
+    pub dst_factor: BlendFactor,
+}
+
+impl BlendMode {
+    /// Classic alpha blend: `src * src_alpha + dst * (1 - src_alpha)`.
+    #[must_use]
+    pub const fn alpha() -> Self {
+        Self {
+            src_factor: BlendFactor::SrcAlpha,
+            dst_factor: BlendFactor::OneMinusSrcAlpha,
+        }
+    }
+
+    /// Additive glow: `src * src_alpha + dst` — brightens what is behind.
+    #[must_use]
+    pub const fn additive() -> Self {
+        Self {
+            src_factor: BlendFactor::SrcAlpha,
+            dst_factor: BlendFactor::One,
+        }
+    }
+
+    /// Multiplicative fade: `src * dst + dst * 0` — tints what is behind.
+    #[must_use]
+    pub const fn multiply() -> Self {
+        Self {
+            src_factor: BlendFactor::DstColor,
+            dst_factor: BlendFactor::Zero,
+        }
+    }
 }
 
 /// Numeric format of a single vertex attribute.
@@ -159,15 +274,23 @@ pub struct VertexAttribute {
     pub format: VertexFormat,
 }
 
-/// Layout of interleaved vertex data bound into a draw call.
-///
-/// Passed to [`GraphicsBackend::compile_render_pipeline`] so the backend
-/// can bake the vertex-input description into the render pipeline.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct VertexLayout {
-    /// Number of bytes between consecutive vertices.
+/// Input rate of a vertex-input binding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VertexInputRate {
+    /// One element per vertex.
+    Vertex,
+    /// One element per instance.
+    Instance,
+}
+
+/// One vertex-input buffer binding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VertexBindingLayout {
+    /// Number of bytes between consecutive elements.
     pub stride: u32,
-    /// Vertex attributes, in binding order.
+    /// Whether the binding advances per vertex or per instance.
+    pub rate: VertexInputRate,
+    /// Attributes read from this binding (offsets are within one element).
     pub attributes: Vec<VertexAttribute>,
 }
 
@@ -182,8 +305,18 @@ pub struct PipelineConfig {
     pub topology: Topology,
     /// Face culling mode.
     pub cull_mode: CullMode,
-    /// Vertex input layout.
-    pub vertex_layout: VertexLayout,
+    /// Vertex-input bindings, in binding order (binding index = list
+    /// position). v0.1 draw arity: AT MOST ONE Vertex-rate binding and
+    /// AT MOST ONE Instance-rate binding (compile_render_pipeline
+    /// rejects more with InvalidArgument); the list shape is the
+    /// future multi-stream surface.
+    pub vertex_bindings: Vec<VertexBindingLayout>,
+    /// Fixed-function depth test / write. `None` (default) disables the
+    /// depth test entirely — fragments pass through in draw order.
+    pub depth: Option<DepthState>,
+    /// Fixed-function color blend. `None` (default) writes fragments
+    /// opaquely.
+    pub blend: Option<BlendMode>,
 }
 
 // ── Opaque handle types ───────────────────────────────────────────
@@ -259,6 +392,116 @@ impl Drop for GpuBuffer {
     }
 }
 
+// ── Textures (M1) ─────────────────────────────────────────────────
+
+/// Description of an immutable texture to create (M1).
+///
+/// Textures are created and uploaded in one call — [`GraphicsBackend::
+/// create_texture`] — and cannot be mutated afterwards. Glyph atlases
+/// rebuild rather than update (Miriami's model); in-place updates belong
+/// to the M2 compute-written-texture conversation (Zunesha ADR 0005
+/// Phase 2's ownership ledger).
+///
+/// `data` is tightly-packed `RGBA8`, row-major, top-left origin,
+/// `len == width * height * 4`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextureDesc {
+    /// Width in texels. Both dimensions must be non-zero.
+    pub width: u32,
+    /// Height in texels.
+    pub height: u32,
+}
+
+impl TextureDesc {
+    /// Validate the descriptor against an upload payload.
+    ///
+    /// Returns the expected byte length (`w * h * 4`) on success, or
+    /// `InvalidArgument` for a zero extent or a payload whose length is
+    /// not exactly the tightly-packed RGBA8 stride.
+    pub fn validate(&self, data: &[u8]) -> Result<usize> {
+        if self.width == 0 || self.height == 0 {
+            return Err(GraphicsError::InvalidArgument {
+                message: format!(
+                    "texture extent must be non-zero (got {}x{})",
+                    self.width, self.height
+                ),
+            });
+        }
+        // Checked arithmetic: u32::MAX extents must error, not panic
+        // (review round 1, P1).
+        let Some(expected) = (self.width as usize)
+            .checked_mul(self.height as usize)
+            .and_then(|texels| texels.checked_mul(4))
+        else {
+            return Err(GraphicsError::InvalidArgument {
+                message: format!(
+                    "texture extent overflows the address space ({}x{})",
+                    self.width, self.height
+                ),
+            });
+        };
+        if data.len() != expected {
+            return Err(GraphicsError::InvalidArgument {
+                message: format!(
+                    "RGBA8 texture data must be exactly w*h*4 bytes ({}x{} expects {expected}, got {})",
+                    self.width,
+                    self.height,
+                    data.len()
+                ),
+            });
+        }
+        Ok(expected)
+    }
+}
+
+/// Texel filtering for a [`Texture`]'s sampler.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FilterMode {
+    /// Nearest-neighbour — exact texel reads (verification images,
+    /// pixel-art atlases).
+    Nearest,
+    /// Linear interpolation between the four nearest texels.
+    #[default]
+    Linear,
+}
+
+/// An immutable, uploaded, sampleable image (M1).
+///
+/// Opaque handle — the backend owns the GPU resources and destroys them
+/// on drop. Bound by [`GraphicsBackend::draw_textured`] as **set 0**:
+/// the sampled image at **binding 0** and its sampler at **binding 1**
+/// (WGSL: `texture_2d<f32>` `@group(0) @binding(0)` + `sampler`
+/// `@group(0) @binding(1)` — WGSL/naga cannot express Vulkan's
+/// combined-image-sampler; this split is the expressible form). Must not
+/// outlive the backend; textures bound into a frame that is still being
+/// recorded are retired at that frame's completion, not destroyed
+/// out from under it.
+pub struct Texture {
+    pub(crate) raw: *mut c_void,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) drop_fn: fn(*mut c_void),
+}
+
+impl std::fmt::Debug for Texture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Texture")
+            .field("raw", &self.raw)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .finish()
+    }
+}
+
+unsafe impl Send for Texture {}
+unsafe impl Sync for Texture {}
+
+impl Drop for Texture {
+    fn drop(&mut self) {
+        (self.drop_fn)(self.raw);
+    }
+}
+
 // (`Frame` lives in `src/frame.rs` — see `pub use frame::Frame`.)
 
 // ── Trait ─────────────────────────────────────────────────────────
@@ -301,8 +544,95 @@ pub trait GraphicsBackend: Sized {
     ///
     /// Used for vertex, index, or uniform storage. The buffer's
     /// interpretation at draw time is fixed by the pipeline's
-    /// [`VertexLayout`].
+    /// [`VertexBindingLayout`] list.
     fn create_buffer<T: bytemuck::Pod>(&self, data: &[T]) -> Result<GpuBuffer>;
+
+    /// Adopt an externally-created `zunesha::Buffer` as a `GpuBuffer`
+    /// WITHOUT any Goldenweek-side upload — the buffer's contents were
+    /// written by another client of the shared device (Borsalino's
+    /// dispatch, or zunesha's own staging). Zero copies, zero
+    /// re-uploads: the draw reads the same physical buffer.
+    ///
+    /// Same-graphics-queue writes only in v0.1: queue FIFO ordering
+    /// makes the writes visible to subsequently recorded draws.
+    /// Cross-family (compute-queue) writes require ownership transfer
+    /// — deliberately out of scope (M2 / Zunesha ADR 0005 Phase 2).
+    #[cfg(all(feature = "vulkan", not(target_os = "macos")))]
+    /// `device` is the shared device the buffer was created on — it must
+    /// be the device this backend borrowed (checked by identity), and the
+    /// buffer itself must answer to that device (zunesha
+    /// `owns_buffer`, since zunesha 0.3) — a foreign-device buffer is
+    /// rejected before any Vulkan command. The import's provenance is
+    /// validated by the substrate, not by caller assertion.
+    ///
+    /// Rejection is NON-CONSUMING: every `Err` carries the buffer back
+    /// ([`GraphicsError::ImportRejected`]) — no adoption happened and
+    /// the caller retains it for their own disposition.
+    fn import_zunesha_buffer(
+        &self,
+        device: &zunesha::vulkan::VulkanDevice,
+        buffer: zunesha::Buffer,
+    ) -> Result<GpuBuffer>;
+
+    /// Create an immutable texture and upload `data` (M1).
+    ///
+    /// `desc.validate` fixes the contract: tightly-packed RGBA8,
+    /// `len == w * h * 4`, non-zero extent. The upload is complete when
+    /// this returns (synchronous submit-and-wait) — the texture is
+    /// immediately sampleable by [`draw_textured`](Self::draw_textured).
+    fn create_texture(
+        &self,
+        desc: &TextureDesc,
+        data: &[u8],
+        filter: FilterMode,
+    ) -> Result<Texture>;
+
+    /// Record a textured draw call into `frame` (M1).
+    ///
+    /// Identical to [`draw`](Self::draw) except `texture` is bound as
+    /// **set 0** — sampled image at binding 0, sampler at binding 1 (the
+    /// WGSL/naga-expressible form of a combined sampler). The pipeline's
+    /// fragment shader may sample it; a shader that does not reference
+    /// the bindings simply does not sample them (set 0 is declared on
+    /// every pipeline layout).
+    fn draw_textured(
+        &self,
+        frame: &mut Frame,
+        pipeline: &RenderPipeline,
+        vertices: &GpuBuffer,
+        vertex_count: u32,
+        texture: &Texture,
+    ) -> Result<()>;
+
+    /// Record a non-indexed instanced draw into `frame`.
+    ///
+    /// `vertices` is bound at the pipeline's Vertex-rate binding,
+    /// `instances` at its Instance-rate binding; `vertex_count` and
+    /// `instance_count` are the draw's first parameters.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_instanced(
+        &self,
+        frame: &mut Frame,
+        pipeline: &RenderPipeline,
+        vertices: &GpuBuffer,
+        instances: &GpuBuffer,
+        vertex_count: u32,
+        instance_count: u32,
+    ) -> Result<()>;
+
+    /// Record a non-indexed instanced textured draw into `frame`
+    /// (the M1 texture set + the M3 instance binding).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_instanced_textured(
+        &self,
+        frame: &mut Frame,
+        pipeline: &RenderPipeline,
+        vertices: &GpuBuffer,
+        instances: &GpuBuffer,
+        vertex_count: u32,
+        instance_count: u32,
+        texture: &Texture,
+    ) -> Result<()>;
 
     /// Acquire the next frame for rendering.
     ///
@@ -314,7 +644,7 @@ pub trait GraphicsBackend: Sized {
     /// Record a non-indexed draw call into `frame`.
     ///
     /// `vertices` is bound as vertex input (interpreted per the pipeline's
-    /// [`VertexLayout`]); `vertex_count` is the number of vertices to draw.
+    /// `vertex_bindings`); `vertex_count` is the number of vertices to draw.
     /// Call zero or more times per frame before [`present`](Self::present).
     fn draw(
         &self,
@@ -353,6 +683,60 @@ impl GraphicsBackend for NoBackendStub {
         Err(GraphicsError::NoBackend)
     }
     fn create_buffer<T: bytemuck::Pod>(&self, _data: &[T]) -> Result<GpuBuffer> {
+        Err(GraphicsError::NoBackend)
+    }
+    #[cfg(all(feature = "vulkan", not(target_os = "macos")))]
+    fn import_zunesha_buffer(
+        &self,
+        _device: &zunesha::vulkan::VulkanDevice,
+        buffer: zunesha::Buffer,
+    ) -> Result<GpuBuffer> {
+        Err(GraphicsError::ImportRejected {
+            message: "no graphics backend available for current platform".into(),
+            buffer,
+        })
+    }
+    fn create_texture(
+        &self,
+        _desc: &TextureDesc,
+        _data: &[u8],
+        _filter: FilterMode,
+    ) -> Result<Texture> {
+        Err(GraphicsError::NoBackend)
+    }
+    fn draw_textured(
+        &self,
+        _frame: &mut Frame,
+        _pipeline: &RenderPipeline,
+        _vertices: &GpuBuffer,
+        _vertex_count: u32,
+        _texture: &Texture,
+    ) -> Result<()> {
+        Err(GraphicsError::NoBackend)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn draw_instanced(
+        &self,
+        _frame: &mut Frame,
+        _pipeline: &RenderPipeline,
+        _vertices: &GpuBuffer,
+        _instances: &GpuBuffer,
+        _vertex_count: u32,
+        _instance_count: u32,
+    ) -> Result<()> {
+        Err(GraphicsError::NoBackend)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn draw_instanced_textured(
+        &self,
+        _frame: &mut Frame,
+        _pipeline: &RenderPipeline,
+        _vertices: &GpuBuffer,
+        _instances: &GpuBuffer,
+        _vertex_count: u32,
+        _instance_count: u32,
+        _texture: &Texture,
+    ) -> Result<()> {
         Err(GraphicsError::NoBackend)
     }
     fn acquire_frame(&self) -> Result<Frame> {
@@ -437,8 +821,26 @@ mod tests {
         let cfg = PipelineConfig::default();
         assert_eq!(cfg.topology, Topology::TriangleList);
         assert_eq!(cfg.cull_mode, CullMode::None);
-        assert!(cfg.vertex_layout.attributes.is_empty());
-        assert_eq!(cfg.vertex_layout.stride, 0);
+        assert!(
+            cfg.vertex_bindings.is_empty(),
+            "no vertex-input bindings by default"
+        );
+        assert!(cfg.depth.is_none(), "no depth test by default (additive)");
+        assert!(cfg.blend.is_none(), "no blending by default (additive)");
+    }
+
+    #[test]
+    fn depth_state_defaults_to_less_write() {
+        let d = DepthState::default();
+        assert_eq!(d.compare, CompareOp::Less);
+        assert!(d.write_enable);
+    }
+
+    #[test]
+    fn alpha_blend_defaults_to_src_alpha() {
+        let b = BlendMode::alpha();
+        assert_eq!(b.src_factor, BlendFactor::SrcAlpha);
+        assert_eq!(b.dst_factor, BlendFactor::OneMinusSrcAlpha);
     }
 
     #[test]
@@ -446,6 +848,61 @@ mod tests {
         assert_eq!(VertexFormat::Float32x2.byte_size(), 8);
         assert_eq!(VertexFormat::Float32x3.byte_size(), 12);
         assert_eq!(VertexFormat::Float32x4.byte_size(), 16);
+    }
+
+    /// A drop function that touches nothing — lets the stub test build
+    /// zero-handle opaque types without a backend.
+    fn noop_drop(_: *mut std::ffi::c_void) {}
+
+    #[test]
+    fn stub_reports_no_backend_for_the_draw_family() {
+        // M3: the whole draw family — plain, textured, instanced,
+        // instanced-textured — is a total surface on the stub. (The import
+        // seam's NoBackend case lives with the Vulkan tests: a
+        // `zunesha::Buffer` cannot be fabricated without a device.)
+        let stub = NoBackendStub;
+        let mut frame = Frame {
+            raw: std::ptr::null_mut(),
+            drop_fn: noop_drop,
+        };
+        let pipeline = RenderPipeline {
+            raw: std::ptr::null_mut(),
+            drop_fn: noop_drop,
+        };
+        let vertices = GpuBuffer {
+            raw: std::ptr::null_mut(),
+            len: 0,
+            drop_fn: noop_drop,
+        };
+        let instances = GpuBuffer {
+            raw: std::ptr::null_mut(),
+            len: 0,
+            drop_fn: noop_drop,
+        };
+        let texture = Texture {
+            raw: std::ptr::null_mut(),
+            width: 1,
+            height: 1,
+            drop_fn: noop_drop,
+        };
+        assert!(matches!(
+            stub.draw(&mut frame, &pipeline, &vertices, 3),
+            Err(GraphicsError::NoBackend)
+        ));
+        assert!(matches!(
+            stub.draw_textured(&mut frame, &pipeline, &vertices, 3, &texture),
+            Err(GraphicsError::NoBackend)
+        ));
+        assert!(matches!(
+            stub.draw_instanced(&mut frame, &pipeline, &vertices, &instances, 3, 2),
+            Err(GraphicsError::NoBackend)
+        ));
+        assert!(matches!(
+            stub.draw_instanced_textured(
+                &mut frame, &pipeline, &vertices, &instances, 3, 2, &texture
+            ),
+            Err(GraphicsError::NoBackend)
+        ));
     }
 
     #[test]
@@ -464,5 +921,67 @@ mod tests {
 
         let buffer = stub.create_buffer(&[0.0f32; 3]);
         assert!(matches!(buffer, Err(GraphicsError::NoBackend)));
+    }
+
+    // ---- M1: textures & sampled images ----
+
+    #[test]
+    fn texture_desc_rejects_zero_extent() {
+        assert!(
+            TextureDesc {
+                width: 0,
+                height: 2
+            }
+            .validate(&[0u8; 8])
+            .is_err()
+        );
+        assert!(
+            TextureDesc {
+                width: 2,
+                height: 0
+            }
+            .validate(&[0u8; 8])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn texture_desc_rejects_bad_stride() {
+        // RGBA8: len must be exactly w * h * 4.
+        assert!(
+            TextureDesc {
+                width: 2,
+                height: 2
+            }
+            .validate(&[0u8; 15])
+            .is_err()
+        );
+        assert!(
+            TextureDesc {
+                width: 2,
+                height: 2
+            }
+            .validate(&[0u8; 17])
+            .is_err()
+        );
+        assert!(
+            TextureDesc {
+                width: 2,
+                height: 2
+            }
+            .validate(&[0u8; 16])
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn texture_desc_overflow_returns_error_not_panic() {
+        // RED probe (review r1 P1): u32::MAX dims must not panic.
+        let r = TextureDesc {
+            width: u32::MAX,
+            height: u32::MAX,
+        }
+        .validate(&[]);
+        assert!(r.is_err());
     }
 }

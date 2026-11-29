@@ -6,10 +6,10 @@ Goldenweek follows IA gitflow as defined in the
 [`ia-gitflow`](https://github.com/Industrial-Algebra/ia-toolkit/blob/main/skills/ia-gitflow/SKILL.md)
 skill. Read it before touching branches.
 
-> Note: the repo is currently bootstrapping on `main` (initial scaffold). Once
-> the gitflow structure is initialized — `develop` branch, branch protection,
-> CI — **all** feature work goes through `develop` via PRs. The rules below
-> apply from that point on.
+> The gitflow structure is live: `develop` exists, `main` and `develop` are
+> protected (PRs only, required CI checks, admins included), and CI runs on
+> every PR. All feature work goes through `develop` via PRs. The repo is
+> mirrored to the IA Forgejo (king-ghidorah) via dual-push on `origin`.
 
 ### Branch Model
 
@@ -60,9 +60,12 @@ feature gates additive only, every public item documented.
 - **Structural correctness, not numerical exactness.** Verification effort
   targets valid surfaces/pipelines/frames. Numerical exactness is Borsalino's
   concern (and Miriami's design doc says so explicitly).
-- **Device model (v0.1).** Goldenweek owns its own graphics+present device,
-  independent of Borsalino's compute device. Compute→render interop is a
-  documented future ADR — do not silently couple the two libraries without one.
+- **Device model.** Goldenweek borrows the shared Zunesha device
+  (`VulkanBackend<'a>` over a borrowed `zunesha::vulkan::VulkanDevice`,
+  Zunesha ADR 0001) — the same device Borsalino computes on, which is what
+  makes compute→render buffer interop zero-copy. It never owns a device.
+  The historical "independent device, future interop ADR" wording was a
+  pre-Step-C fossil (corrected 2026-10-12 per the rabbit-hole report).
 
 ## License
 

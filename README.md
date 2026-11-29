@@ -1,5 +1,6 @@
 # Goldenweek
 
+[![CI](https://github.com/Industrial-Algebra/Goldenweek/actions/workflows/ci.yml/badge.svg)](https://github.com/Industrial-Algebra/Goldenweek/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](./LICENSE)
 
 Thin GPU **graphics** abstraction for the Industrial Algebra ecosystem.
@@ -11,6 +12,36 @@ Thin GPU **graphics** abstraction for the Industrial Algebra ecosystem.
 
 - **[docs/architecture.md](docs/architecture.md)** — purpose, the graphics surface, and relationship to Zunesha.
 - **[docs/adr/0001 — Graphics surface and scope](docs/adr/0001-graphics-surface-and-scope.md)** — the v0.1 refusal list and rationale.
+
+## Documentation
+
+- **[Book](book/src/SUMMARY.md)** (deployed at release) — concepts, guide, API map, design, examples.
+- **[docs/architecture.md](docs/architecture.md)** — purpose, the graphics surface, and relationship to Zunesha.
+- **[ADR 0001 — Graphics surface and scope](docs/adr/0001-graphics-surface-and-scope.md)** — the v0.1 refusal list and rationale.
+- **[ADR 0002 — Headless verification and device pinning](docs/adr/0002-headless-verification-and-device-pinning.md)** — how the examples verify themselves.
+- **[Roadmap](docs/ROADMAP.md)** and **[Critique](book/src/design/critique.md)** — what v0.1.0 delivers and what is honestly weak.
+
+## Examples
+
+```bash
+cargo run --features vulkan --example triangle   # magenta triangle, verified by readback
+cargo run --features vulkan --example textured   # textured quad, 4 distinct quadrant texels
+cargo run --features vulkan --example instanced  # one draw call, 4 per-instance quads
+```
+
+Every example *verifies itself* by pixel readback (ADR 0002) — no
+"it probably rendered" exits.
+
+## Feature flags
+
+| Feature | Effect | Platform |
+|---|---|---|
+| *(default: none)* | trait + opaque handles + `NoBackendStub` — every operation returns `NoBackend` | all |
+| `vulkan` | the complete Vulkan backend (via `ash` FFI over the shared Zunesha device) | Linux, Windows |
+| `metal` | *(reserved)* — lands post-v0.1, substrate-first | macOS |
+
+The zero-copy import seam requires **zunesha ≥ 0.3** (substrate-side
+`owns_buffer` provenance check).
 
 Goldenweek is the graphics sibling of
 [Borsalino](https://github.com/Industrial-Algebra/Borsalino). Where Borsalino
@@ -30,11 +61,16 @@ and a documented refusal list that defines the scope.
 
 ## Quick Start
 
-```rust
-use goldenweek::{GraphicsBackend, PipelineConfig, SurfaceHandle};
+```rust,ignore
+// cfg(feature = "vulkan") — construction borrows the shared Zunesha device
+// (ADR 0001: one device, shared with Borsalino's compute).
+let device = zunesha::vulkan::VulkanDevice::init_with(
+    zunesha::InitRequest::prefer_graphics(),
+)?;
 
-// Caller provides the platform surface (see SurfaceHandle docs).
-let gpu = goldenweek::init_for_surface(surface)?;
+// Caller provides the platform surface (see SurfaceHandle docs) —
+// Goldenweek never owns a window.
+let gpu = goldenweek::init(&device, surface)?;
 
 let pipeline = gpu.compile_render_pipeline(
     "vs_main", goldenweek::kernels::FLAT_TRIANGLE_VERT,
@@ -62,19 +98,21 @@ gpu.present(frame)?;
 | **Surface** | n/a (no presentation) | `SurfaceHandle` (caller-owned) |
 | **Backends** | Metal (`objc` FFI), Vulkan (`ash`) | Metal (`objc` FFI), Vulkan (`ash`) |
 | **Translation** | WGSL → MSL / SPIR-V via naga | WGSL → MSL / SPIR-V via naga |
-| **Device model (v0.1)** | owns its own compute device | owns its own graphics+present device |
+| **Device model** | borrows the shared Zunesha device | borrows the shared Zunesha device |
 | **Default** | synchronous dispatch | synchronous frame loop |
 
-The two are **parallel** device libraries, not layered. Compute→render
-interop (particle systems, compute-then-draw) is a documented future concern
-— see [Architecture](#architecture).
+The two are **parallel** render/compute libraries over the **same shared
+substrate** — compute→render interop (a buffer Borsalino filled bound as a
+Goldenweek vertex buffer, zero-copy) falls out of the shared device, not
+out of a bridge — see [Architecture](#architecture) and
+[Zunesha ADR 0001](https://github.com/Industrial-Algebra/Zunesha/blob/develop/docs/adr/0001-shared-device-substrate.md).
 
 ## Backends
 
 | Backend | Platform | Feature | Status |
 |---|---|---|---|
-| Metal | macOS (Apple Silicon) | `metal` | 🚧 v0.2 — raw `objc_msgSend` FFI |
-| Vulkan | Linux, Windows | `vulkan` | 🚧 v0.2 — raw `ash` FFI |
+| Metal | macOS (Apple Silicon) | `metal` | 🚧 pending Zunesha-Metal (substrate-first) |
+| Vulkan | Linux, Windows | `vulkan` | ✅ v0.1 — swapchain, pipeline, draw, verified readback |
 | Stub | Any | (none) | ✅ `NoBackendStub` — safe fallback |
 
 v0.1 ships the trait, opaque handle types, and the stub. Both backends hand-roll
@@ -93,8 +131,15 @@ collapses complexity and is reversible only via a documented ADR:
 | 2 | **No `wgpu` dependency.** Hand-roll Metal/Vulkan FFI. | Maximum auditability; true Borsalino lineage. |
 | 3 | **No scene graph, no materials, no text/font.** | Those belong to Miriami (the framework layer). Goldenweek is the dumb device layer. |
 | 4 | **No async-by-default.** Synchronous `acquire → draw → present`. | Matches Borsalino's dispatch model and the WASM-host story in Baedeker. |
-| 5 | **No depth/stencil, blend, or multisample at v0.1.** | Flat-shaded triangles prove the architecture first. |
+| 5 | **No stencil or multisample at v0.1** — depth testing and color blending ship via `PipelineConfig::depth` / `PipelineConfig::blend` (increment 6). | Depth + blending landed with hardware-verified tests; stencil/MSAA remain for later increments. |
 | 6 | **No textures at v0.1.** | Grow by proven need. |
+
+> **v0.1.0 status update:** refusals 5 and 6 have since been reversed by
+> proven need through the ADR process — textures and sampled images (M1)
+> and depth/blending shipped; instanced draws and the zero-copy import
+> seam (M3) landed with the same discipline. The refusal *table* stays:
+> each reversal is a recorded decision, not a scope drift. Stencil/MSAA
+> and windowing remain refused.
 
 ## Architecture
 
