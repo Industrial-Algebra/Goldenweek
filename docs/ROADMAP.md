@@ -2,17 +2,22 @@
 
 - **Status:** living document — sequenced by consumer need, per ADR 0001's
   reversibility clause (nothing lands without a concrete consumer).
-- **Primary consumers today:** none published (Goldenweek is pre-0.1.0);
-  the alignment target is **Miriami** (graphics-framework sibling, currently
+- **v0.1.0 snapshot (2026-11-29):** first release — the Vulkan backend through
+  M3 (textures, instanced batches, zero-copy import). Metal, M2
+  (cross-queue compute→render), and timeline semaphores are the next arcs.
+- **Primary consumers today:** none published; the alignment target is
+  **Miriami** (graphics-framework sibling, currently
   no-code ideation) and the Borsalino↔Miriami compute→render seam.
 
-## Current state (2026-10-12)
+## Current state (v0.1.0, 2026-11-29)
 
-Vulkan backend complete through increment 7 on develop (trait surface,
-Zunesha device borrow, swapchain + frame lifecycle, WGSL→SPIR-V pipelines
-(naga), verified draw + `read_pixels`, depth testing + blending, and
-swapchain resize/recreate — the latter merged after an eleven-round
-converged review, 23 findings fixed). Metal is staged behind
+Vulkan backend complete: the full trait surface, Zunesha device borrow,
+swapchain + frame lifecycle, WGSL→SPIR-V pipelines (naga) with
+compile-time validation, verified draw + `read_pixels`, depth testing +
+blending, swapchain resize/recreate, textures and sampled images (M1),
+instanced draws + the zero-copy import seam over `zunesha`
+`owns_buffer` (M3). Each milestone merged behind a converged review loop
+(M1: 13 rounds, 21 findings; M3: 2 rounds). Metal is staged behind
 Zunesha-Metal (substrate-first sequencing).
 
 ## Miriami alignment
