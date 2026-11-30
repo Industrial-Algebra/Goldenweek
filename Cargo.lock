@@ -469,8 +469,6 @@ dependencies = [
 [[package]]
 name = "zunesha"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "88d431148cf251e18146cd8abd4f3e6ac9f7c0683d41dfd9e7515bddfd970791"
 dependencies = [
  "ash",
  "bytemuck",

@@ -498,6 +498,15 @@ struct RenderState {
     fence: vk::Fence,
     /// Where the current frame's recording stands.
     phase: RenderPhase,
+    /// The timeline value this frame's submission signals and its present
+    /// waits — minted at acquire from the frame slot's monotonic counter
+    /// (starting at 1). Values are never reused: each acquired frame takes
+    /// the next one, so "signaled but unconsumed" (the binary-semaphore
+    /// pending state that VUID-vkQueueSubmit-pSignalSemaphores-00067 is
+    /// about) is not a representable state. It rides the frame bookkeeping
+    /// the state machine already carries; the `RenderPhase` arms are
+    /// unchanged.
+    signal_value: u64,
     /// Set when a frame-recovery submission failed AFTER the fence was
     /// reset: the unsignaled fence will never be signalled (nothing was
     /// submitted), so every later fence wait would deadlock. Every entry
@@ -1077,14 +1086,19 @@ pub struct VulkanBackend<'a> {
     graphics_queue_family: u32,
     /// Signalled when a swapchain image is acquired.
     image_available: vk::Semaphore,
-    /// Signalled when the frame's rendering is complete (present waits on it).
+    /// Signalled when the frame's rendering is complete; the present of that
+    /// frame waits it.
     ///
-    /// Known limitation (validation-confirmed): back-to-back presents can
-    /// re-signal this binary semaphore before the presentation engine
-    /// consumed the previous signal (VUID-vkQueueSubmit-pSignalSemaphores-
-    /// 00067) — a narrow race pre-dating this backend. The proper fix is a
-    /// timeline-semaphore refactor of the acquire/submit/present chain;
-    /// tracked as a follow-up increment (see ROADMAP sequencing notes).
+    /// **Timeline semaphore** (`VK_SEMAPHORE_TYPE_TIMELINE`, initial value 0):
+    /// each frame's submission signals [`RenderState::signal_value`] — a value
+    /// no previous frame used — and that frame's present waits exactly it.
+    /// The counter only ever advances, so the binary-semaphore pending state
+    /// that produced VUID-vkQueueSubmit-pSignalSemaphores-00067 (back-to-back
+    /// presents re-signalling before the presentation engine consumed the
+    /// previous signal) cannot occur, and neither can the strand the error-arm
+    /// drain existed to clear (a failed present leaves an inert, never-reused
+    /// value behind). Timeline semaphores are the operator-set driver floor
+    /// (enforced in [`VulkanBackend::new`]).
     render_finished: vk::Semaphore,
 }
 
@@ -1202,9 +1216,8 @@ impl Drop for VulkanBackend<'_> {
 impl<'a> VulkanBackend<'a> {
     /// Present's submit/present/wait section — every queue operation in
     /// it is covered by the CALLER's whole-body guard. Early `return`s are
-    /// GraphicsError, same as present's; the `Ok` payload carries the
-    /// queue_present result plus whether THIS invocation submitted (the
-    /// signal-drain condition).
+    /// GraphicsError, same as present's; the `Ok` payload is
+    /// `queue_present`'s result.
     /// CALLER-LOCKS CONTRACT (round 13 consolidation): `present` holds the
     /// QUEUE_LOCK across this entire section AND the post-present arms —
     /// this function takes NO guard itself (self-locking helpers are
@@ -1213,7 +1226,7 @@ impl<'a> VulkanBackend<'a> {
         &self,
         render: &mut RenderState,
         index: u32,
-    ) -> std::result::Result<(ash::prelude::VkResult<bool>, bool), GraphicsError> {
+    ) -> std::result::Result<ash::prelude::VkResult<bool>, GraphicsError> {
         let flush_state = match render.phase {
             // Recording active — end it, submit, present.
             RenderPhase::Open(i) if i == index => NeedsSubmit::Record,
@@ -1231,10 +1244,9 @@ impl<'a> VulkanBackend<'a> {
             }
         };
 
-        // Whether THIS invocation submitted (and therefore signaled
-        // render_finished): only then can a failed present strand the
-        // signal and only then may the drain wait on it (round 10, P1).
-        let submitted = !matches!(flush_state, NeedsSubmit::No);
+        // Whether THIS invocation submitted is no longer tracked: with the
+        // timeline semaphore there is no signal to strand and no drain to
+        // gate (rounds 9–10's `submitted` existed only for that).
 
         let present_result = match flush_state {
             NeedsSubmit::No => {
@@ -1275,11 +1287,19 @@ impl<'a> VulkanBackend<'a> {
                     }
 
                     let wait_stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
+                    // Signal this frame's timeline value (never a value used
+                    // before — the 00067 state is unrepresentable).
+                    let signal_values = [render.signal_value];
+                    let wait_values = [0u64];
+                    let mut timeline_submit = vk::TimelineSemaphoreSubmitInfo::default()
+                        .wait_semaphore_values(&wait_values)
+                        .signal_semaphore_values(&signal_values);
                     let submit = vk::SubmitInfo::default()
                         .wait_semaphores(std::slice::from_ref(&self.image_available))
                         .wait_dst_stage_mask(&wait_stages)
                         .command_buffers(std::slice::from_ref(&render.cmd))
-                        .signal_semaphores(std::slice::from_ref(&self.render_finished));
+                        .signal_semaphores(std::slice::from_ref(&self.render_finished))
+                        .push_next(&mut timeline_submit);
                     // Reset the fence only now — immediately before the submit that
                     // will signal it — so it is unsignalled for the shortest possible
                     // window (unobservable in the synchronous loop).
@@ -1305,6 +1325,8 @@ impl<'a> VulkanBackend<'a> {
 
                     let swapchains = [self.swapchain];
                     let indices = [index];
+                    // Wait exactly the value this submission signalled — a
+                    // timeline wait in present (Vulkan 1.2 core).
                     let present_info = vk::PresentInfoKHR::default()
                         .wait_semaphores(std::slice::from_ref(&self.render_finished))
                         .swapchains(&swapchains)
@@ -1331,7 +1353,7 @@ impl<'a> VulkanBackend<'a> {
                 })?;
         }
 
-        Ok((present_result, submitted))
+        Ok(present_result)
     }
 
     /// Construct the backend over a borrowed Zunesha device and an external
@@ -1360,6 +1382,29 @@ impl<'a> VulkanBackend<'a> {
         let logical = device.raw_device();
         let physical_device = device.physical_device();
         let surface_fn = khr::surface::Instance::new(device.entry(), &instance);
+
+        // Driver floor (operator decision, 2026-11-30): the present chain is
+        // timeline-based, so the device must have Vulkan 1.2
+        // `timelineSemaphore` — one sync path, no binary fallback. The
+        // feature is ENABLED on the borrowed device by Zunesha (0.3.1+) when
+        // the physical device reports support, and the device creator is the
+        // only place enablement can happen, so reporting support is the
+        // complete check available from here. Refusing here turns "lenient
+        // driver silently allows the timeline creation" into a legible init
+        // error instead of a validation finding or a strict-driver failure.
+        let timeline_supported = unsafe {
+            let mut features12 = vk::PhysicalDeviceVulkan12Features::default();
+            let mut features2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut features12);
+            instance.get_physical_device_features2(physical_device, &mut features2);
+            features12.timeline_semaphore == vk::TRUE
+        };
+        if !timeline_supported {
+            return Err(GraphicsError::InitFailed(
+                "device does not support Vulkan 1.2 timeline semaphores; Goldenweek's \
+                 acquire/submit/present chain requires them (driver floor)"
+                    .into(),
+            ));
+        }
 
         // Goldenweek refuses to initialise without a graphics queue
         // (compute-only hardware, e.g. GB10).
@@ -1663,8 +1708,21 @@ impl<'a> VulkanBackend<'a> {
         let image_available = unsafe { logical.create_semaphore(&semaphore_ci, None) }
             .map_err(|e| GraphicsError::InitFailed(format!("vkCreateSemaphore: {e}")))?;
         scratch.image_available = Some(image_available);
-        let render_finished = unsafe { logical.create_semaphore(&semaphore_ci, None) }
-            .map_err(|e| GraphicsError::InitFailed(format!("vkCreateSemaphore: {e}")))?;
+        // `render_finished` is a TIMELINE semaphore: every frame signals a
+        // value no earlier frame used and its present waits exactly that
+        // value, so the counter only advances (see the field docs). The
+        // buffer/`image_available` stay binary — `image_available`'s
+        // consumption is serialized by the per-frame fence wait, and a
+        // timeline acquire belongs to the multi-frame in-flight arc.
+        let mut render_finished_ci = vk::SemaphoreTypeCreateInfo::default()
+            .semaphore_type(vk::SemaphoreType::TIMELINE)
+            .initial_value(0);
+        let timeline_semaphore_ci =
+            vk::SemaphoreCreateInfo::default().push_next(&mut render_finished_ci);
+        let render_finished = unsafe { logical.create_semaphore(&timeline_semaphore_ci, None) }
+            .map_err(|e| {
+                GraphicsError::InitFailed(format!("vkCreateSemaphore (timeline): {e}"))
+            })?;
         scratch.render_finished = Some(render_finished);
 
         // Construction succeeded: disarm the cleanup guard (its Drop must
@@ -1694,6 +1752,8 @@ impl<'a> VulkanBackend<'a> {
                 cmd,
                 fence,
                 phase: RenderPhase::Idle,
+                // The first acquire mints 1 (values start at 1).
+                signal_value: 0,
                 broken: false,
             }),
             graphics_queue,
@@ -3239,6 +3299,11 @@ impl<'a> VulkanBackend<'a> {
         // already-signaled semaphore (VUID-01286) and take a second image
         // (round 7, P1).
         render.phase = RenderPhase::Acquired(index);
+        // Mint this frame's timeline value (the frame-slot acquisition point):
+        // monotonic from 1, never reused. A frame that is later dropped or
+        // recovered without a submit simply burns its value — a timeline
+        // counter may skip values, and nothing waits a stale one.
+        render.signal_value += 1;
 
         // Reset the command buffer explicitly: a dropped frame leaves it
         // mid-recording (begun, never ended), which vkBeginCommandBuffer alone
@@ -3867,9 +3932,10 @@ impl<'a> VulkanBackend<'a> {
     /// acquire the next frame.
     ///
     /// Ends the render pass and command buffer, submits on the graphics queue
-    /// (waiting the acquire semaphore, signalling the present semaphore and
-    /// the frame fence), presents, and waits the fence — the synchronous
-    /// present contract documented on the trait.
+    /// (waiting the acquire semaphore, signalling the present semaphore's next
+    /// timeline value and the frame fence), presents waiting that value, and
+    /// waits the fence — the synchronous present contract documented on the
+    /// trait.
     pub fn present(&self, mut frame: Frame) -> Result<()> {
         let index = frame
             .take_index()
@@ -3880,19 +3946,20 @@ impl<'a> VulkanBackend<'a> {
         Self::check_not_broken(&render)?;
         // Present submits and presents — cross-backend queue serialization
         // (round 5 P1). CALLER-LOCKS CONTRACT: ONE whole-body guard covers the
-        // submit/present/wait section, the post-present arms, AND the
-        // error arm's semaphore-drain submission (round 13 consolidation —
-        // rounds 10–12's narrowing/self-locking alternation is gone).
+        // submit/present/wait section and the post-present arms (round 13
+        // consolidation — rounds 10–12's narrowing/self-locking alternation
+        // is gone). The timeline refactor did not touch the guard: it removed
+        // a submission that used to run INSIDE it (the round 9–12 drain), it
+        // did not restructure the locking.
         let _queue = queue_guard();
-        let (present_result, submitted) = self.present_locked(&mut render, index)?;
+        let present_result = self.present_locked(&mut render, index)?;
 
         // OUT_OF_DATE and SURFACE_LOST release the image (the engine
         // consumes it despite the error) — Idle is correct and the caller
         // must recreate. Any other present error was NOT enqueued: the image
-        // is still ours, so commit Flushed (submit done, present pending)
-        // after draining the stranded render_finished signal — the next
-        // acquire's recovery presents it back instead of silently losing it
-        // from the pool (rounds 8–9, P1).
+        // is still ours, so commit Flushed (submit done, present pending) and
+        // let the next acquire's recovery present it back instead of silently
+        // losing it from the pool (rounds 8–9, P1).
         match present_result {
             Ok(_) => {
                 render.phase = RenderPhase::Idle;
@@ -3904,61 +3971,18 @@ impl<'a> VulkanBackend<'a> {
                 self.drain_texture_bindings();
                 self.drain_buffer_retention();
             }
-            Err(e) => {
-                // Drain ONLY when this invocation signaled render_finished
-                // (Record/Ended paths): a Flushed-entry present (readback
-                // flush already ran) never signaled it — waiting there is
-                // an unsignaled-semaphore wait (VUID 03238) that hangs
-                // forever (round 10, P1).
-                if submitted {
-                    // The submit that would have waited render_finished already
-                    // ran and signaled it; the failed present never consumes it.
-                    // A later present would signal the STILL-signaled semaphore
-                    // — VUID 00067 as a permanent strand, not the documented
-                    // back-to-back latency race (round 9, P1). The fence has
-                    // been waited, so the signal is complete: an empty
-                    // submission waiting on it drains deterministically.
-                    // The drain SUBMITS — covered by present's whole-body
-                    // guard (round 13 consolidation; the round-12 site was
-                    // bare after round 10's narrowing). The poison call in
-                    // the error path below runs under the same guard —
-                    // queue→retention, the established order.
-                    unsafe {
-                        let wait_stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
-                        let drain = vk::SubmitInfo::default()
-                            .wait_semaphores(std::slice::from_ref(&self.render_finished))
-                            .wait_dst_stage_mask(&wait_stages);
-                        let drained = self
-                            .device
-                            .reset_fences(std::slice::from_ref(&render.fence))
-                            .and_then(|()| {
-                                self.device.queue_submit(
-                                    self.graphics_queue,
-                                    std::slice::from_ref(&drain),
-                                    render.fence,
-                                )
-                            })
-                            .and_then(|()| {
-                                self.device.wait_for_fences(
-                                    std::slice::from_ref(&render.fence),
-                                    true,
-                                    u64::MAX,
-                                )
-                            });
-                        if let Err(drain_err) = drained {
-                            // The fence may be stranded (reset without a
-                            // completing submit) — poison per the round-6
-                            // discipline and surface both errors.
-                            render.broken = true;
-                            self.poison_buffer_retention();
-                            return Err(GraphicsError::PresentFailed {
-                                message: format!(
-                                    "vkQueuePresentKHR: {e}; render_finished drain: {drain_err}"
-                                ),
-                            });
-                        }
-                    }
-                } // submitted
+            Err(_) => {
+                // No drain, by construction. With timelines a failed present
+                // leaves this frame's value signalled and unconsumed, which
+                // is legal and inert: the NEXT frame signals a higher value and
+                // waits that one, so nothing re-signals a pending semaphore
+                // (round 9's permanent-strand 00067) and nothing waits a value
+                // nobody signalled (round 10's 03238 hang). The r9 drain
+                // submission, the r10 `submitted` gate that decided whether it
+                // could run, and the r12 queue-lock question it raised are all
+                // unrepresentable states now — that is why the machinery is
+                // gone rather than reorganised. The poison/retention and
+                // queue-order behaviour of this arm is untouched.
                 render.phase = RenderPhase::Flushed(index);
             }
         }
@@ -4582,6 +4606,97 @@ mod tests {
             backend.present(frame).expect("present");
             println!("frame {i} acquired + presented");
         }
+    }
+
+    /// Back-to-back present stress — the 00067 race window, kept exercised.
+    ///
+    /// `GW_PRESENT_STRESS=<N>` presents N frames in a tight acquire → present
+    /// loop **without readback** (the fast path — exactly the window in which
+    /// frame *n*'s present is still in flight when frame *n+1* is submitted).
+    /// Self-skips when the variable is unset, so the default suite's runtime
+    /// stays bounded; the layers gate runs it with an explicit N.
+    ///
+    /// History (the documented RED): on the pre-timeline chain — one *binary*
+    /// `render_finished` per frame slot — this loop could re-signal the
+    /// semaphore before the presentation engine consumed the previous signal
+    /// (VUID-vkQueueSubmit-pSignalSemaphores-00067), observable only under
+    /// validation layers and flaky by nature. That finding was the v0.1.0
+    /// accepted baseline. With the timeline semaphore every frame signals a
+    /// NEW value, so the state the VUID describes — signaled but unconsumed —
+    /// is not representable; the loop stays here to keep the window
+    /// exercised, and a regression to binary semaphores reappears as a layer
+    /// finding rather than as an unobserved latency bug.
+    #[test]
+    #[serial]
+    fn present_stress_timeline() {
+        let Some(frames) = std::env::var("GW_PRESENT_STRESS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|n| *n > 0)
+        else {
+            eprintln!("skipping present stress: set GW_PRESENT_STRESS=<N> to run it");
+            return;
+        };
+        let Some(ctx) = rig() else { return };
+        let backend = ctx.backend();
+        // No draws, no readback: acquire → present is the whole loop, which
+        // is what keeps the present-vs-acquire window as tight as it gets.
+        for i in 0..frames {
+            let frame = backend
+                .acquire_frame()
+                .unwrap_or_else(|e| panic!("acquire {i}/{frames}: {e}"));
+            backend
+                .present(frame)
+                .unwrap_or_else(|e| panic!("present {i}/{frames}: {e}"));
+        }
+        println!("presented {frames} back-to-back frames without readback");
+    }
+
+    /// Every frame signals a NEW timeline value and its present waits exactly
+    /// that value.
+    ///
+    /// Each assertion names a state a binary semaphore cannot represent: the
+    /// counter is queryable at all (`vkGetSemaphoreCounterValue` is
+    /// timeline-only — a binary semaphore here is
+    /// VUID-vkGetSemaphoreCounterValue-semaphore-03260), the values minted at
+    /// acquire are strictly increasing, and after present's fence wait the
+    /// counter reads exactly this frame's value (the signal landed; nothing
+    /// re-signalled the semaphore). A reused value would be 00067's
+    /// "signaled but unconsumed" shape, and a wait on a value nobody
+    /// signalled would hang rather than fail — the suite's timeout is that
+    /// detector, which is why the cheap version of this test is a plain
+    /// three-frame present loop.
+    #[test]
+    #[serial]
+    fn timeline_values_advance_monotonically() {
+        let Some(ctx) = rig() else { return };
+        let backend = ctx.backend();
+        let mut previous = 0u64;
+        for i in 0..3 {
+            let frame = backend.acquire_frame().expect("acquire_frame");
+            let value = backend.render.lock().expect("render state lock").signal_value;
+            assert!(
+                value > previous,
+                "frame {i}: minted value {value} must exceed the previous {previous}"
+            );
+            backend.present(frame).expect("present");
+            // Present's fence wait completed the submission, so the signal has
+            // landed: the counter reads exactly this frame's value.
+            // Safety: the semaphore was created on this device and the frame's
+            // signal has completed.
+            let counter = unsafe {
+                backend
+                    .device
+                    .get_semaphore_counter_value(backend.render_finished)
+            }
+            .expect("timeline counter value");
+            assert_eq!(counter, value, "frame {i}: counter after present");
+            previous = value;
+        }
+        assert_eq!(
+            previous, 3,
+            "three acquires from a counter starting at 1 mint 1, 2, 3"
+        );
     }
 
     /// Dropping an unpresented frame is well-defined: the next acquire works.

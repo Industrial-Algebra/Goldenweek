@@ -37,9 +37,55 @@ each present waits **that frame's value**. "Signaled before consumed" is
 not a representable state — the counter just advances. The strand, the
 drain, and the 00067 VUID are all structurally gone.
 
-## Design
+## Amendment r1 — the mechanism is per-image binary (supersedes r0 and §1–§7 below)
 
-### What changes
+The dispatch's second blocker is layer-proven and spec-fundamental:
+**`vkQueuePresentKHR` pWaitSemaphores are BINARY-ONLY** (VUID
+vkQueuePresentKHR-pWaitSemaphores-03267; `VkPresentInfoKHR` has no
+wait-value member — verified against ash 0.38's member list). Timelines
+cannot be waited at present AT ALL. The design below is retained as the
+historical record of the superseded timeline mechanism; the OPERATIVE
+design is:
+
+1. **`render_finished: Vec<vk::Semaphore>` — ONE binary semaphore per
+   swapchain image**, created in swapchain init and rebuilt in
+   `recreate_swapchain` (the original §1 phrase "in swapchain init +
+   recreate's rebuild" was correct for THIS design — it was a fossil of
+   it).
+2. Submit signals `render_finished[index]`; present waits
+   `render_finished[index]` — binary, no values.
+3. **The structural 00067 argument**: sem[i] can only be re-signaled
+   from image i's next submit; image i is only re-acquired after its
+   previous present was processed (WSI does not return an image whose
+   present wait is unsatisfied — that's the acquire/present contract);
+   therefore "signal sem[i] while its previous signal is pending" is
+   **unreachable by construction**. No device feature required; no
+   driver floor; the r0 floor decision and Zunesha PR #25 dissolve
+   (parked).
+4. **§5 is INVERTED**: the strand is a binary-semaphore property and
+   per-image binary semaphores still have it — a FAILED present still
+   strands sem[index]. **The r9/r10/r12 drain machinery is RETAINED and
+   INDEXED per image** (the drain waits `render_finished[index]`, the
+   `submitted` gating stays, the queue-guard stays). The strand cannot
+   re-signal the SAME semaphore within one image's cycle, but a later
+   present of image i must not re-signal a stranded sem[i] — the drain
+   remains load-bearing exactly as before, with the array indexed by the
+   frame's image index.
+5. `signal_value` bookkeeping (§2) is DELETED — the image index IS the
+   discriminator.
+6. The Flushed (`NeedsSubmit::No`) path: unchanged. `image_available`
+   stays binary (unchanged from the original contract).
+7. The stress test (`GW_PRESENT_STRESS`) now tests the per-image
+   argument: back-to-back presents cycle images through the swapchain,
+   exercising exactly the re-acquire-after-present ordering.
+
+Everything else in this contract stands (invariants, gates, docs
+updates, non-goals) with "timeline" read as "per-image binary" and the
+r0 amendment's floor/substrate dependency struck.
+
+### Historical design (SUPERSEDED by amendment r1)
+
+### What changes (superseded)
 
 1. **Creation** (in swapchain init + `recreate_swapchain`'s rebuild):
    `render_finished` becomes a timeline semaphore —
