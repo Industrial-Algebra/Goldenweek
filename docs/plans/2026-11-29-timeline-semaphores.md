@@ -129,6 +129,30 @@ drain, and the 00067 VUID are all structurally gone.
 4. Full existing suite green (50 vulkan + 11 stub) — no regressions in
    the readback/flush paths that share the submit chain.
 
+## Amendment (r0, operator decisions after the dispatch's blocker report)
+
+The dispatch found a real substrate boundary (03252: Zunesha 0.3.0 never
+enabled `timelineSemaphore`; lenient drivers silently allow the creation —
+local-green/distant-red). Resolutions:
+
+1. **Zunesha enablement (PR #25, `feat/timeline-semaphore-support`)**
+   enables the feature when the physical device reports it; rides a
+   **zunesha 0.3.1** release. The registry window `"0.3"` already covers
+   it; only the lockfile moves.
+2. **Driver floor (operator decision, 2026-11-30): REQUIRE timeline
+   support.** One sync path. `VulkanBackend::new` queries
+   `PhysicalDeviceVulkan12Features.timeline_semaphore` on the physical
+   device; unsupported → `InitFailed` with a message naming the driver
+   floor. No binary fallback path — the dual-path surface is exactly the
+   r9–r12 churn the 13-round loop burned on, and the baseline stays
+   unambiguous.
+3. **Verification while 0.3.1 is unpublished**: `[patch.crates-io]`
+   scratch pointing at
+   `/home/lucien/working/industrial-algebra/Zunesha`
+   (checked out on `feat/timeline-semaphore-support`) — the adoption-PR
+   pattern. The registry gate re-runs before the PR; the PR's CI needs
+   0.3.1 published.
+
 ## Non-goals
 
 - Multi-frame in-flight (per-frame overlap) — separate arc.
