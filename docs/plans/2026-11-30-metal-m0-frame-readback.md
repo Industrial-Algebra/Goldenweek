@@ -1261,9 +1261,9 @@ Exactly the ten tests in the verbatim source. Observable assertions:
    leak assertion, and it can fail).
 5. `null_surface_refused` — `Err(InitFailed(_))`.
 6. `zero_extent_refused` — `Err(InitFailed(_))`.
-7. `readback_is_destrided` — `bytes_per_row(100) == 256` (premise) and
-   `len == 100*8*4`, not `256*8*4`.
-8. `bytes_per_row_rounds_up_to_256` — 64→256, 100→256, 65→512, 1→256.
+7. `readback_is_destrided` — `bytes_per_row(100) == 512` (premise; **corrected in verify — the plan first said 256, an arithmetic error: 100 px × 4 B = 400 B cannot fit a 256-byte row**) and
+   `len == 100*8*4`, not `512*8*4`.
+8. `bytes_per_row_rounds_up_to_256` — 64→256, 100→512, 65→512, 1→256.
 9. `clear_color_is_four_f64` — `size_of == 32`, `CLEAR_COLOR.a == 1.0`.
 10. `pixel_format_constant_is_bgra8` — `== 80`.
 
