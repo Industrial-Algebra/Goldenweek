@@ -49,6 +49,3 @@ required-features = ["vulkan"]
 [[example]]
 name = "instanced"
 required-features = ["vulkan"]
-
-[patch.crates-io]
-zunesha = { path = "/home/lucien/working/industrial-algebra/Zunesha" }

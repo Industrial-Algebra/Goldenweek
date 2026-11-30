@@ -5,6 +5,44 @@ All notable changes to Goldenweek are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed — per-image present semaphores retire the 00067 latency race
+
+- **One binary `render_finished` semaphore per swapchain image** (was a
+  single semaphore for the one frame slot). Image `i`'s submit signals
+  `render_finished[i]` and image `i`'s present waits it, so a semaphore can
+  only be re-signalled after its image is re-acquired — and the WSI does not
+  return an image until its previous present was processed. The
+  back-to-back present race
+  (VUID-vkQueueSubmit-pSignalSemaphores-00067) is therefore unreachable by
+  construction rather than merely unlikely, and it leaves the accepted
+  validation baseline: **its presence is now a finding** (05137
+  deliberate-leak observables remain). The per-image array is created with
+  the swapchain and rebuilt in `recreate_swapchain` (the semaphores are
+  image resources).
+- **The error-arm drain is retained and indexed per image.** A failed
+  present still strands `render_finished[i]` — the *permanent* 00067 strand
+  is a binary-semaphore property, and per-image semaphores bound it to one
+  image's cycle without removing it. The r9/r10/r12 drain submission, its
+  round-10 `submitted` gate, and the round-13 queue-guard discipline are
+  unchanged; the drain now waits `render_finished[index]`.
+- **The timeline-semaphore plan was not implementable, and this release
+  records why.** `vkQueuePresentKHR`'s `pWaitSemaphores` are **binary-only**
+  (VUID-vkQueuePresentKHR-pWaitSemaphores-03267) and `VkPresentInfoKHR` has
+  no wait-value member, so a timeline semaphore can never be the semaphore
+  the presentation engine waits on; timeline values also ride
+  `VkTimelineSemaphoreSubmitInfo` (pNext), not `VkSubmitInfo` fields. The
+  earlier plan (and the `render_finished` source comment and ROADMAP note
+  that pointed at it) is corrected in the ROADMAP, the book's verification
+  baseline and critique, and the field's docs.
+- Tests: `present_stress_timeline` (env-gated `GW_PRESENT_STRESS=<N>`;
+  N back-to-back acquire→present cycles without readback, self-skipping when
+  unset — the layer gate is its detector), `present_semaphores_are_per_image`
+  (array arity + distinct handles + the loop actually cycles images), and
+  `recreate_rebuilds_present_semaphores` (fresh handles, per-image count,
+  frame loop clean afterwards).
+
 ## [0.1.0] — 2026-11-29
 
 ### Changed — import provenance hardened (zunesha 0.3)
