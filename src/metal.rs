@@ -788,9 +788,12 @@ mod tests {
     /// The frame's +1 is the ONLY reference on these objects (the factories
     /// return them autoreleased and the acquire pool has drained), so a
     /// plain drop would deallocate them and `retainCount` would be a
-    /// use-after-free. The test therefore takes its OWN +1 on each first:
-    /// the frame's release is then observable as `2 → 1`, and the test's
-    /// own +1 is released at the end.
+    /// use-after-free. The test therefore takes its OWN +1 on each first,
+    /// so the objects outlive the frame's drop. The assertion is a
+    /// DELTA — `retainCount` falls by exactly one on each — never an
+    /// absolute value: another owner (a future OS retaining the drawable
+    /// internally, say) would shift the absolutes while the frame's own
+    /// release stays exactly one (review r2 P3).
     #[test]
     #[serial]
     fn dropped_frame_releases_its_plus_ones() {
@@ -806,7 +809,10 @@ mod tests {
             let c: u64 = msg_send![obj(cmd), retainCount];
             (d, c)
         };
-        assert_eq!(before, (2, 2), "frame +1 and test +1 on each");
+        assert!(
+            before.0 >= 2 && before.1 >= 2,
+            "frame +1 and test +1 on each: {before:?}"
+        );
         drop(frame);
         // `release` is synchronous; our test-side +1 keeps both alive, so
         // reading retainCount is valid — it must be exactly one less.
@@ -816,7 +822,7 @@ mod tests {
             (d, c)
         };
         assert_eq!(
-            after,
+            (before.0 - after.0, before.1 - after.1),
             (1, 1),
             "drop must release exactly one reference on each (drawable, cmd): before {before:?} after {after:?}"
         );

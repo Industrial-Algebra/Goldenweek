@@ -1,6 +1,13 @@
 # M0 — MetalBackend: device borrow, CAMetalLayer surface, frame, readback (generation contract)
 
-**Date:** 2026-11-30 · **Branch:** `feature/metal-m0-frame` · **Status:** contract for dispatch
+**Date:** 2026-11-30 · **Branch:** `feature/metal-m0-frame` · **Status:** **dispatched, verified, reviewed** (PR #22) — a RECORD, not a live template
+
+> **This contract is a record of what was dispatched and how it was
+> corrected.** The verbatim `src/metal.rs` block below is synchronised to
+> the merged source (review r2 P2: a stale block still carried the
+> cached-extent readback and would have reintroduced the r1 P1 SIGABRT if
+> copied). For new work, read `src/metal.rs` itself — the code is the
+> truth; this file is the decision history (D1–D6) and the probed facts.
 **Written from:** Hantaro (M5 Max) per `2026-11-29-metal-arc-handoff.md`.
 **Coordination:** touches `src/metal.rs` (new), `src/frame.rs`, `src/lib.rs`,
 `Cargo.toml`, `.github/workflows/ci.yml`, `README.md`, `CHANGELOG.md`. Does
@@ -389,6 +396,12 @@ fn drop_frame_inner(raw: *mut std::ffi::c_void) {
 // Copyright (C) 2026 Industrial Algebra
 // SPDX-License-Identifier: Apache-2.0
 
+// objc 0.2's `sel_impl!` macro (expanded by every `msg_send!`) still
+// references the legacy `cfg(cargo-clippy)` value, which the modern
+// check-cfg lint flags. The reference originates upstream, not here.
+// (Same absorption as Zunesha `src/metal.rs`.)
+#![allow(unexpected_cfgs)]
+
 //! Metal render backend (macOS, `metal` feature) — M0: the frame loop and
 //! the ADR 0002 readback primitive.
 //!
@@ -416,11 +429,19 @@ fn drop_frame_inner(raw: *mut std::ffi::c_void) {
 //! there is **no queue lock** (the Vulkan backend's `QUEUE_LOCK`/caller-
 //! locks machinery exists because Vulkan queues are externally
 //! synchronised — not true here). Exclusivity is the **`&mut Frame`**: the
-//! trait's own contract, and the only proof needed. Metal's drawable pool
-//! (three outstanding; `nextDrawable` returns nil beyond) is the natural
-//! one-frame-at-a-time bound. `present` runs `commit → waitUntilCompleted →
-//! present`, so when it returns the next acquire is safe — the trait's
-//! "blocks until it is safe to begin the next frame", with no invented lock.
+//! trait's own contract, and the only proof needed. `present` runs `commit
+//! → waitUntilCompleted → present`, so when it returns the next acquire is
+//! safe — the trait's "blocks until it is safe to begin the next frame",
+//! with no invented lock.
+//!
+//! There is NO drawable-count bound to lean on: measured on the M5
+//! (macOS, 2026-11-30), a headless layer hands out 10+ unpresented
+//! drawables before `nextDrawable` returns nil (the "pool of 3" often
+//! cited is not a limit on this OS). The frame contract is therefore purely
+//! ownership: a `Frame` owns its +1s and releases them at present or drop
+//! (`dropped_frame_releases_its_plus_ones` observes the release directly —
+//! an earlier test that inferred it from pool exhaustion was blind to a
+//! leak, review r1 P2).
 //!
 //! ## What M0 does NOT do
 //!
@@ -431,8 +452,8 @@ use crate::frame::FrameInner;
 use crate::{Frame, GraphicsError, Result, SurfaceHandle};
 use std::ffi::c_void;
 
-use objc::{class, msg_send, sel, sel_impl};
 use objc::runtime::Object;
+use objc::{class, msg_send, sel, sel_impl};
 
 // ── Framework links ───────────────────────────────────────────────
 
@@ -461,7 +482,7 @@ pub(crate) fn release_objc(ptr: *mut c_void) {
 
 /// Read an `NSString` into a Rust `String` ("(null)" for null).
 unsafe fn nsstring_read(ns: *mut c_void) -> String {
-    let utf8: *const std::os::raw::c_char = msg_send![obj(ns), UTF8String];
+    let utf8: *const std::os::raw::c_char = unsafe { msg_send![obj(ns), UTF8String] };
     if utf8.is_null() {
         return "(null)".into();
     }
@@ -475,8 +496,8 @@ unsafe fn nserror_read(err: *mut c_void) -> String {
     if err.is_null() {
         return "(no error object)".into();
     }
-    let d: *mut c_void = msg_send![obj(err), localizedDescription];
-    nsstring_read(d)
+    let d: *mut c_void = unsafe { msg_send![obj(err), localizedDescription] };
+    unsafe { nsstring_read(d) }
 }
 
 // ── Metal struct ABI (by-value on ARM64 — must be #[repr(C)]) ─────
@@ -546,7 +567,7 @@ const CLEAR_COLOR: ClearColor = ClearColor {
 
 /// Round `n` up to a multiple of `align` (`align > 0`).
 const fn round_up(n: u64, align: u64) -> u64 {
-    (n + align - 1) / align * align
+    n.div_ceil(align) * align
 }
 
 // ── The backend ───────────────────────────────────────────────────
@@ -562,6 +583,11 @@ const fn round_up(n: u64, align: u64) -> u64 {
 /// Frame`.
 pub struct MetalBackend<'a> {
     /// The borrowed Zunesha device — never owned, never released.
+    ///
+    /// Load-bearing even though unread after construction: it pins the
+    /// borrow (`'a`), so the raw device/queue pointers above cannot
+    /// outlive it.
+    #[allow(dead_code)]
     device: &'a zunesha::metal::MetalDevice,
     /// The raw `MTLDevice` (a borrowed pointer; validity = `device`'s).
     raw_device: *mut c_void,
@@ -699,7 +725,7 @@ impl<'a> MetalBackend<'a> {
     /// frame's `cmd` — the one-time flush (D3). Idempotent: a null `cmd`
     /// means already flushed; nothing happens.
     fn flush_frame(&self, frame: &Frame) -> Result<()> {
-        let Some(mut cmd) = frame.peek_metal().map(|(_, c)| c) else {
+        let Some(cmd) = frame.peek_metal().map(|(_, c)| c) else {
             return Err(GraphicsError::InvalidDraw {
                 message: "frame has no drawable (already presented?)".into(),
             });
@@ -728,6 +754,20 @@ impl<'a> MetalBackend<'a> {
             )));
         }
         Ok(())
+    }
+}
+
+// A `Result<MetalBackend, _>` is compared in tests (and consumers will
+// want it); the borrowed `MetalDevice` is not `Debug`, so print the
+// backend's own handles instead.
+impl std::fmt::Debug for MetalBackend<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MetalBackend")
+            .field("raw_device", &self.raw_device)
+            .field("queue", &self.queue)
+            .field("layer", &self.layer)
+            .field("extent", &self.extent)
+            .finish_non_exhaustive()
     }
 }
 
@@ -846,8 +886,7 @@ impl crate::GraphicsBackend for MetalBackend<'_> {
 
             // The render pass: one colour attachment, clear, store. The
             // descriptor and encoder are autoreleased (+0) — never released.
-            let rpd: *mut c_void =
-                msg_send![class!(MTLRenderPassDescriptor), renderPassDescriptor];
+            let rpd: *mut c_void = msg_send![class!(MTLRenderPassDescriptor), renderPassDescriptor];
             let attachments: *mut c_void = msg_send![obj(rpd), colorAttachments];
             let attachment: *mut c_void =
                 msg_send![obj(attachments), objectAtIndexedSubscript: 0u64];
@@ -855,8 +894,7 @@ impl crate::GraphicsBackend for MetalBackend<'_> {
             let _: () = msg_send![obj(attachment), setLoadAction: LOAD_ACTION_CLEAR];
             let _: () = msg_send![obj(attachment), setStoreAction: STORE_ACTION_STORE];
             let _: () = msg_send![obj(attachment), setClearColor: CLEAR_COLOR];
-            let encoder: *mut c_void =
-                msg_send![obj(cmd), renderCommandEncoderWithDescriptor: rpd];
+            let encoder: *mut c_void = msg_send![obj(cmd), renderCommandEncoderWithDescriptor: rpd];
             if encoder.is_null() {
                 release_objc(cmd);
                 release_objc(drawable);
@@ -876,11 +914,11 @@ impl crate::GraphicsBackend for MetalBackend<'_> {
     /// — the trait's "safe to acquire the next frame" — then present.
     /// Consumes the frame; both +1s are released here.
     fn present(&self, mut frame: Frame) -> Result<()> {
-        let (drawable, cmd) = frame.take_metal().ok_or_else(|| {
-            GraphicsError::PresentFailed {
+        let (drawable, cmd) = frame
+            .take_metal()
+            .ok_or_else(|| GraphicsError::PresentFailed {
                 message: "frame has no drawable (already presented?)".into(),
-            }
-        })?;
+            })?;
         objc::rc::autoreleasepool(|| unsafe {
             let mut failed: Option<GraphicsError> = None;
             if !cmd.is_null() {
@@ -928,12 +966,26 @@ impl MetalBackend<'_> {
                 message: "frame has no drawable (already presented?)".into(),
             });
         };
-        let (w, h) = self.extent;
+        // The drawable's texture is the ONLY truth about the frame's size.
+        // `self.extent` is what this backend asked the layer for at
+        // construction; a shared layer can have been resized since (review
+        // r1 P1 — a stale extent made the blit encode an out-of-bounds copy).
+        let (w, h) = unsafe {
+            let texture: *mut c_void = msg_send![obj(drawable), texture];
+            let w: u64 = msg_send![obj(texture), width];
+            let h: u64 = msg_send![obj(texture), height];
+            (w, h)
+        };
+        if w == 0 || h == 0 {
+            return Err(GraphicsError::Internal(
+                "drawable texture reports a zero extent".into(),
+            ));
+        }
         let row = Self::bytes_per_row(w) as usize;
         let len = row
             .checked_mul(h as usize)
             .ok_or_else(|| GraphicsError::Internal("readback size overflows".into()))?;
-        let out = unsafe {
+        unsafe {
             objc::rc::autoreleasepool(|| -> Result<Vec<u8>> {
                 let staging: *mut c_void = msg_send![
                     obj(self.raw_device),
@@ -998,15 +1050,18 @@ impl MetalBackend<'_> {
                 release_objc(staging);
                 Ok(out)
             })
-        };
-        out
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    // `acquire_frame`/`present` live on the trait; `MetalDevice::init_with`
+    // lives on zunesha's `Device` trait.
+    use crate::GraphicsBackend;
     use serial_test::serial;
+    use zunesha::Device as _;
 
     /// The test rig: a Zunesha Metal device + a headless `CAMetalLayer`
     /// (no window — the Metal headless story, ADR 0002). Field order is
@@ -1119,23 +1174,59 @@ mod tests {
         backend.present(frame).expect("present after two readbacks");
     }
 
-    /// An abandoned frame (dropped, never presented) releases both of its
-    /// +1s and the next acquire succeeds — the Metal "stale frame"
-    /// behaviour: no lock to reset, no semaphore to recover.
+    /// An abandoned frame (dropped, never presented) releases BOTH of its
+    /// +1s. (Review r1 P2: the original test inferred this from a "pool of
+    /// 3" — but Metal recycles drawables by layer policy, not by our
+    /// retain count, so a leak left that test green. This test observes the
+    /// release directly.)
+    ///
+    /// The frame's +1 is the ONLY reference on these objects (the factories
+    /// return them autoreleased and the acquire pool has drained), so a
+    /// plain drop would deallocate them and `retainCount` would be a
+    /// use-after-free. The test therefore takes its OWN +1 on each first,
+    /// so the objects outlive the frame's drop. The assertion is a
+    /// DELTA — `retainCount` falls by exactly one on each — never an
+    /// absolute value: another owner (a future OS retaining the drawable
+    /// internally, say) would shift the absolutes while the frame's own
+    /// release stays exactly one (review r2 P3).
     #[test]
     #[serial]
-    fn dropped_frame_releases_and_next_acquire_succeeds() {
+    fn dropped_frame_releases_its_plus_ones() {
         let Some(rig) = Rig::new() else { return };
         let backend = rig.backend();
         let frame = backend.acquire_frame().expect("acquire_frame");
+        let (drawable, cmd) = frame.peek_metal().expect("frame state");
+        let before = unsafe {
+            // Test-side +1 on each, so the objects outlive the frame's drop.
+            let _: () = msg_send![obj(drawable), retain];
+            let _: () = msg_send![obj(cmd), retain];
+            let d: u64 = msg_send![obj(drawable), retainCount];
+            let c: u64 = msg_send![obj(cmd), retainCount];
+            (d, c)
+        };
+        assert!(
+            before.0 >= 2 && before.1 >= 2,
+            "frame +1 and test +1 on each: {before:?}"
+        );
         drop(frame);
-        // Three more acquires prove the pool was not exhausted by the
-        // abandoned drawable (the pool is 3 deep; a leak would return nil
-        // on the third).
-        for i in 0..3 {
-            let f = backend.acquire_frame().unwrap_or_else(|e| panic!("acquire {i}: {e:?}"));
-            backend.present(f).expect("present");
-        }
+        // `release` is synchronous; our test-side +1 keeps both alive, so
+        // reading retainCount is valid — it must be exactly one less.
+        let after = unsafe {
+            let d: u64 = msg_send![obj(drawable), retainCount];
+            let c: u64 = msg_send![obj(cmd), retainCount];
+            (d, c)
+        };
+        assert_eq!(
+            (before.0 - after.0, before.1 - after.1),
+            (1, 1),
+            "drop must release exactly one reference on each (drawable, cmd): before {before:?} after {after:?}"
+        );
+        // Release the test-side +1s (the frame's are gone; these are ours).
+        release_objc(cmd);
+        release_objc(drawable);
+        // And the loop is still usable afterwards.
+        let f = backend.acquire_frame().expect("acquire after drop");
+        backend.present(f).expect("present");
     }
 
     /// A null layer handle is refused at construction (never dereferenced).
@@ -1160,8 +1251,15 @@ mod tests {
         }
     }
 
-    /// The readback is de-strided: a 100-wide frame (row pitch 256)
-    /// produces `100*8*4` bytes, not `256*8*4`.
+    /// The readback is de-strided: a 100-wide frame (400 used bytes per
+    /// row, pitched to 512) produces `100*8*4` bytes, not `512*8*4`.
+    ///
+    /// (The plan's text says "row pitch 256" / `bytes_per_row(100) == 256`;
+    /// that is arithmetically impossible — 100 px × 4 B = 400 B does not fit
+    /// in a 256-byte row, and Metal asserts `bytes_per_row >=
+    /// used_bytes_per_row`. 512 is the correct 256-multiple pitch for that
+    /// width, so the premise and the "not the pitch" product are asserted
+    /// against it.)
     #[test]
     #[serial]
     fn readback_is_destrided() {
@@ -1169,11 +1267,43 @@ mod tests {
         let backend =
             MetalBackend::with_extent(&rig.device, rig.surface(), Some((100, 8))).expect("100x8");
         assert_eq!(backend.extent(), (100, 8));
-        assert_eq!(MetalBackend::bytes_per_row(100), 256, "pitch premise");
+        assert_eq!(MetalBackend::bytes_per_row(100), 512, "pitch premise");
         let frame = backend.acquire_frame().expect("acquire 100x8");
         let px = backend.read_pixels(&frame).expect("read 100x8");
-        assert_eq!(px.len(), 100 * 8 * 4, "de-strided, not the 256-byte pitch");
+        assert_eq!(px.len(), 100 * 8 * 4, "de-strided, not the 512-byte pitch");
         backend.present(frame).expect("present 100x8");
+    }
+
+    /// The readback dimensions come from the DRAWABLE's texture, never the
+    /// backend's configured extent — a `CAMetalLayer` is a shared, mutable
+    /// object the caller (or a second backend over the same layer) may
+    /// resize at any time. (Review r1 P1: with a stale 128×128 cached extent
+    /// over a layer since resized to 64×64, the blit encoded a 128×128 copy
+    /// of a 64×64 texture — a GPU out-of-bounds operation, SIGABRT under
+    /// `MTL_DEBUG_LAYER=1`.) This is the reviewer's reproduction, kept as
+    /// the regression guard.
+    #[test]
+    #[serial]
+    fn readback_follows_layer_resized_after_construction() {
+        let Some(rig) = Rig::new() else { return };
+        let first = MetalBackend::with_extent(&rig.device, rig.surface(), Some((128, 128)))
+            .expect("128 backend");
+        // A second backend over the SAME layer resizes it underneath `first`.
+        let _second = MetalBackend::with_extent(&rig.device, rig.surface(), Some((64, 64)))
+            .expect("64 backend");
+        assert_eq!(
+            first.extent(),
+            (128, 128),
+            "configured extent is stale by design"
+        );
+        let frame = first.acquire_frame().expect("acquire via first");
+        let px = first.read_pixels(&frame).expect("read via first");
+        assert_eq!(
+            px.len(),
+            64 * 64 * 4,
+            "readback follows the drawable, not the cached extent"
+        );
+        first.present(frame).expect("present");
     }
 
     // ---- Device-free unit tests (run on every CI runner) ----
@@ -1181,7 +1311,7 @@ mod tests {
     #[test]
     fn bytes_per_row_rounds_up_to_256() {
         assert_eq!(MetalBackend::bytes_per_row(64), 256);
-        assert_eq!(MetalBackend::bytes_per_row(100), 256);
+        assert_eq!(MetalBackend::bytes_per_row(100), 512);
         assert_eq!(MetalBackend::bytes_per_row(65), 512);
         assert_eq!(MetalBackend::bytes_per_row(1), 256);
     }
