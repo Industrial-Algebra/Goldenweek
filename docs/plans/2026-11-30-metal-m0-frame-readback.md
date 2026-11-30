@@ -74,14 +74,17 @@ M1′–M4′ need: `draw` takes the frame's `cmd` to encode into.
 **D2 — No `FrameState` mutex.** The handoff asks for the frame lifecycle
 "designed, not copied". Metal's answer: `MTLCommandQueue` is thread-safe
 (ADR 0004 §4) so there is no queue lock; the **`&mut Frame` is the
-exclusivity proof** (the trait's documented contract); and Metal's own
-drawable pool (3 outstanding drawables; `nextDrawable` returns nil beyond)
-is the natural "one frame at a time" limit. `present` does
+exclusivity proof** (the trait's documented contract). `present` does
 `commit → waitUntilCompleted → present` — the trait's "blocks until it is
 safe to begin the next frame" — so the next acquire is always safe. No
 invented lock. (The Vulkan side's `RenderState`/`RenderPhase` machine exists
 because Vulkan's queue is externally synchronised and its fence/semaphore
-pairing is fallible; neither is true here.)
+pairing is fallible; neither is true here.) **Do NOT lean on a drawable
+pool bound:** measured on the M5, a headless layer hands out 10+
+unpresented drawables before `nextDrawable` returns nil — the "pool of 3"
+is not a limit on this OS (review r1 P2 corrected the first test that
+assumed it). The frame contract is purely ownership: +1s released at
+present or drop.
 
 **D3 — `read_pixels` flushes once, marks the frame flushed.** First call:
 `commit + waitUntilCompleted` the frame's cmd, **release** the cmd, set
@@ -97,6 +100,14 @@ backend". A distinct name keeps both docs truthful on both platforms.
 **D5 — The macOS CI job lands in M0, not M5′.** `read_pixels` is M0's gate
 and only Hantaro can run it; a contract whose acceptance test cannot run in
 CI is not a contract. M5′ keeps clippy/doc/fmt on macOS.
+
+**D6 — `read_pixels` takes its dimensions from the drawable's texture,
+never from the backend's configured extent.** (Review r1 P1.) A
+`CAMetalLayer` is a shared, mutable object: the caller, or a second backend
+over the same layer, can resize it after construction. The cached extent
+is what this backend *asked for*; `texture.width/height` is the only truth
+at blit time. A stale extent encoded an out-of-bounds copy (SIGABRT under
+`MTL_DEBUG_LAYER=1`). Regression: `readback_follows_layer_resized_after_construction`.
 
 ## Files
 
@@ -1255,17 +1266,22 @@ Exactly the ten tests in the verbatim source. Observable assertions:
 2. `clear_reads_back_as_adr_0002_reference` — `len == 64*64*4`; **every**
    pixel in `[24..=28]` BGR with A `== 255`; present after readback `Ok`.
 3. `readback_reads_twice_stably` — two reads byte-equal; present `Ok`.
-4. `dropped_frame_releases_and_next_acquire_succeeds` — after dropping a
-   frame, **three** further acquire→present cycles succeed (the pool is 3
-   deep; a leaked drawable would return nil on the third — this is the
-   leak assertion, and it can fail).
-5. `null_surface_refused` — `Err(InitFailed(_))`.
-6. `zero_extent_refused` — `Err(InitFailed(_))`.
-7. `readback_is_destrided` — `bytes_per_row(100) == 512` (premise; **corrected in verify — the plan first said 256, an arithmetic error: 100 px × 4 B = 400 B cannot fit a 256-byte row**) and
+4. `dropped_frame_releases_its_plus_ones` — the test takes its OWN +1 on
+   the frame's drawable and cmd (the frame's +1 is otherwise the sole
+   reference — a plain drop deallocates them), then drops the frame:
+   `retainCount` must go `2 → 1` on each. Proven sensitive: under a leak
+   mutation it reads `(2,2) → (2,2)` and fails. Then one more acquire→present
+   succeeds. (Replaces r0's pool-exhaustion test, which was blind to a leak.)
+5. `readback_follows_layer_resized_after_construction` — two backends over
+   one layer, 128×128 then 64×64; reading through the first yields
+   `64*64*4` bytes, not an abort. (Review r1 P1; SIGABRT on the old code.)
+6. `null_surface_refused` — `Err(InitFailed(_))`.
+7. `zero_extent_refused` — `Err(InitFailed(_))`.
+8. `readback_is_destrided` — `bytes_per_row(100) == 512` (premise; **corrected in verify — the plan first said 256, an arithmetic error: 100 px × 4 B = 400 B cannot fit a 256-byte row**) and
    `len == 100*8*4`, not `512*8*4`.
-8. `bytes_per_row_rounds_up_to_256` — 64→256, 100→512, 65→512, 1→256.
-9. `clear_color_is_four_f64` — `size_of == 32`, `CLEAR_COLOR.a == 1.0`.
-10. `pixel_format_constant_is_bgra8` — `== 80`.
+9. `bytes_per_row_rounds_up_to_256` — 64→256, 100→512, 65→512, 1→256.
+10. `clear_color_is_four_f64` — `size_of == 32`, `CLEAR_COLOR.a == 1.0`.
+11. `pixel_format_constant_is_bgra8` — `== 80`.
 
 GPU tests self-skip without a device and **fail hard** under
 `GOLDENWEEK_REQUIRE_METAL`. No hang is possible: `nextDrawable` on a

@@ -34,11 +34,19 @@
 //! there is **no queue lock** (the Vulkan backend's `QUEUE_LOCK`/caller-
 //! locks machinery exists because Vulkan queues are externally
 //! synchronised — not true here). Exclusivity is the **`&mut Frame`**: the
-//! trait's own contract, and the only proof needed. Metal's drawable pool
-//! (three outstanding; `nextDrawable` returns nil beyond) is the natural
-//! one-frame-at-a-time bound. `present` runs `commit → waitUntilCompleted →
-//! present`, so when it returns the next acquire is safe — the trait's
-//! "blocks until it is safe to begin the next frame", with no invented lock.
+//! trait's own contract, and the only proof needed. `present` runs `commit
+//! → waitUntilCompleted → present`, so when it returns the next acquire is
+//! safe — the trait's "blocks until it is safe to begin the next frame",
+//! with no invented lock.
+//!
+//! There is NO drawable-count bound to lean on: measured on the M5
+//! (macOS, 2026-11-30), a headless layer hands out 10+ unpresented
+//! drawables before `nextDrawable` returns nil (the "pool of 3" often
+//! cited is not a limit on this OS). The frame contract is therefore purely
+//! ownership: a `Frame` owns its +1s and releases them at present or drop
+//! (`dropped_frame_releases_its_plus_ones` observes the release directly —
+//! an earlier test that inferred it from pool exhaustion was blind to a
+//! leak, review r1 P2).
 //!
 //! ## What M0 does NOT do
 //!
@@ -563,7 +571,21 @@ impl MetalBackend<'_> {
                 message: "frame has no drawable (already presented?)".into(),
             });
         };
-        let (w, h) = self.extent;
+        // The drawable's texture is the ONLY truth about the frame's size.
+        // `self.extent` is what this backend asked the layer for at
+        // construction; a shared layer can have been resized since (review
+        // r1 P1 — a stale extent made the blit encode an out-of-bounds copy).
+        let (w, h) = unsafe {
+            let texture: *mut c_void = msg_send![obj(drawable), texture];
+            let w: u64 = msg_send![obj(texture), width];
+            let h: u64 = msg_send![obj(texture), height];
+            (w, h)
+        };
+        if w == 0 || h == 0 {
+            return Err(GraphicsError::Internal(
+                "drawable texture reports a zero extent".into(),
+            ));
+        }
         let row = Self::bytes_per_row(w) as usize;
         let len = row
             .checked_mul(h as usize)
@@ -757,25 +779,53 @@ mod tests {
         backend.present(frame).expect("present after two readbacks");
     }
 
-    /// An abandoned frame (dropped, never presented) releases both of its
-    /// +1s and the next acquire succeeds — the Metal "stale frame"
-    /// behaviour: no lock to reset, no semaphore to recover.
+    /// An abandoned frame (dropped, never presented) releases BOTH of its
+    /// +1s. (Review r1 P2: the original test inferred this from a "pool of
+    /// 3" — but Metal recycles drawables by layer policy, not by our
+    /// retain count, so a leak left that test green. This test observes the
+    /// release directly.)
+    ///
+    /// The frame's +1 is the ONLY reference on these objects (the factories
+    /// return them autoreleased and the acquire pool has drained), so a
+    /// plain drop would deallocate them and `retainCount` would be a
+    /// use-after-free. The test therefore takes its OWN +1 on each first:
+    /// the frame's release is then observable as `2 → 1`, and the test's
+    /// own +1 is released at the end.
     #[test]
     #[serial]
-    fn dropped_frame_releases_and_next_acquire_succeeds() {
+    fn dropped_frame_releases_its_plus_ones() {
         let Some(rig) = Rig::new() else { return };
         let backend = rig.backend();
         let frame = backend.acquire_frame().expect("acquire_frame");
+        let (drawable, cmd) = frame.peek_metal().expect("frame state");
+        let before = unsafe {
+            // Test-side +1 on each, so the objects outlive the frame's drop.
+            let _: () = msg_send![obj(drawable), retain];
+            let _: () = msg_send![obj(cmd), retain];
+            let d: u64 = msg_send![obj(drawable), retainCount];
+            let c: u64 = msg_send![obj(cmd), retainCount];
+            (d, c)
+        };
+        assert_eq!(before, (2, 2), "frame +1 and test +1 on each");
         drop(frame);
-        // Three more acquires prove the pool was not exhausted by the
-        // abandoned drawable (the pool is 3 deep; a leak would return nil
-        // on the third).
-        for i in 0..3 {
-            let f = backend
-                .acquire_frame()
-                .unwrap_or_else(|e| panic!("acquire {i}: {e:?}"));
-            backend.present(f).expect("present");
-        }
+        // `release` is synchronous; our test-side +1 keeps both alive, so
+        // reading retainCount is valid — it must be exactly one less.
+        let after = unsafe {
+            let d: u64 = msg_send![obj(drawable), retainCount];
+            let c: u64 = msg_send![obj(cmd), retainCount];
+            (d, c)
+        };
+        assert_eq!(
+            after,
+            (1, 1),
+            "drop must release exactly one reference on each (drawable, cmd): before {before:?} after {after:?}"
+        );
+        // Release the test-side +1s (the frame's are gone; these are ours).
+        release_objc(cmd);
+        release_objc(drawable);
+        // And the loop is still usable afterwards.
+        let f = backend.acquire_frame().expect("acquire after drop");
+        backend.present(f).expect("present");
     }
 
     /// A null layer handle is refused at construction (never dereferenced).
@@ -821,6 +871,38 @@ mod tests {
         let px = backend.read_pixels(&frame).expect("read 100x8");
         assert_eq!(px.len(), 100 * 8 * 4, "de-strided, not the 512-byte pitch");
         backend.present(frame).expect("present 100x8");
+    }
+
+    /// The readback dimensions come from the DRAWABLE's texture, never the
+    /// backend's configured extent — a `CAMetalLayer` is a shared, mutable
+    /// object the caller (or a second backend over the same layer) may
+    /// resize at any time. (Review r1 P1: with a stale 128×128 cached extent
+    /// over a layer since resized to 64×64, the blit encoded a 128×128 copy
+    /// of a 64×64 texture — a GPU out-of-bounds operation, SIGABRT under
+    /// `MTL_DEBUG_LAYER=1`.) This is the reviewer's reproduction, kept as
+    /// the regression guard.
+    #[test]
+    #[serial]
+    fn readback_follows_layer_resized_after_construction() {
+        let Some(rig) = Rig::new() else { return };
+        let first = MetalBackend::with_extent(&rig.device, rig.surface(), Some((128, 128)))
+            .expect("128 backend");
+        // A second backend over the SAME layer resizes it underneath `first`.
+        let _second = MetalBackend::with_extent(&rig.device, rig.surface(), Some((64, 64)))
+            .expect("64 backend");
+        assert_eq!(
+            first.extent(),
+            (128, 128),
+            "configured extent is stale by design"
+        );
+        let frame = first.acquire_frame().expect("acquire via first");
+        let px = first.read_pixels(&frame).expect("read via first");
+        assert_eq!(
+            px.len(),
+            64 * 64 * 4,
+            "readback follows the drawable, not the cached extent"
+        );
+        first.present(frame).expect("present");
     }
 
     // ---- Device-free unit tests (run on every CI runner) ----
