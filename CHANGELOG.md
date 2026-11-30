@@ -36,7 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   earlier plan (and the `render_finished` source comment and ROADMAP note
   that pointed at it) is corrected in the ROADMAP, the book's verification
   baseline and critique, and the field's docs.
-- Tests: `present_stress_timeline` (env-gated `GW_PRESENT_STRESS=<N>`;
+- Tests: `present_stress_per_image` (env-gated `GW_PRESENT_STRESS=<N>`;
   N back-to-back acquire→present cycles without readback, self-skipping when
   unset — the layer gate is its detector), `present_semaphores_are_per_image`
   (array arity + distinct handles + the loop actually cycles images), and
