@@ -1389,7 +1389,8 @@ mod tests {
 
 ## Tests (TDD — RED first, all GPU tests `#[serial]`, rig-pinned)
 
-Exactly the ten tests in the verbatim source. Observable assertions:
+Exactly the eleven tests in the verbatim source (8 GPU, 3 device-free).
+Observable assertions:
 
 1. `acquire_present_roundtrip_and_reuse` — `extent() == (64, 64)`; two
    acquire→present cycles both `Ok`.
@@ -1399,7 +1400,8 @@ Exactly the ten tests in the verbatim source. Observable assertions:
 4. `dropped_frame_releases_its_plus_ones` — the test takes its OWN +1 on
    the frame's drawable and cmd (the frame's +1 is otherwise the sole
    reference — a plain drop deallocates them), then drops the frame:
-   `retainCount` must go `2 → 1` on each. Proven sensitive: under a leak
+   `retainCount` must fall by exactly one on each (a delta — `before − after
+   == (1,1)`; absolutes are not asserted, review r2 P3). Proven sensitive: under a leak
    mutation it reads `(2,2) → (2,2)` and fails. Then one more acquire→present
    succeeds. (Replaces r0's pool-exhaustion test, which was blind to a leak.)
 5. `readback_follows_layer_resized_after_construction` — two backends over
@@ -1444,7 +1446,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --all-features --no-deps 2>&1 | tail -3
 ```
 
 The `GOLDENWEEK_REQUIRE_METAL=1` run MUST show `0 failed` and **no
-`skipping` line** (the 7 GPU tests ran). Expected count on the M5: 10
+`skipping` line** (the 8 GPU tests ran). Expected count on the M5: 11
 Metal tests + the existing default-feature tests.
 
 ## Out of scope (fences)
