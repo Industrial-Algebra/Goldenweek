@@ -58,6 +58,31 @@ jobs:
         # present (e.g. ubuntu-latest). Hardware verification happens on the
         # dev machines (RTX 5080 / Intel ARL) before any release.
 
+  test-macos:
+    name: Test (macOS Apple Silicon, self-hosted)
+    runs-on: [self-hosted, macOS, ARM64]
+    timeout-minutes: 45
+    # Public repo + self-hosted runner: same-repo heads only (agent
+    # branches), never fork PRs. Mirrors Zunesha's macOS job (Holmberg
+    # docs/ci-runners.md).
+    if: |
+      github.event.action != 'labeled' &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    env:
+      # The dedicated hardware job must never pass without touching a real
+      # Metal device: device-init failures hard-fail instead of skipping.
+      GOLDENWEEK_REQUIRE_METAL: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fleet PATH (nix profiles)
+        run: |
+          echo "$HOME/.nix-profile/bin:/run/current-system/sw/bin" >> "$GITHUB_PATH"
+          echo "CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER=/usr/bin/cc" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+      - name: Run tests (metal)
+        run: cargo test --features metal
+
   doc:
     name: Documentation
     runs-on: ubuntu-latest

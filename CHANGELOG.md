@@ -42,6 +42,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (array arity + distinct handles + the loop actually cycles images), and
   `recreate_rebuilds_present_semaphores` (fresh handles, per-image count,
   frame loop clean afterwards).
+### Added — Metal backend, M0 (frame loop + readback)
+
+- **`metal::MetalBackend`** over the borrowed Zunesha `MetalDevice` — the
+  macOS half of `GraphicsBackend`, substrate-first per the ROADMAP's v0.1
+  refusal reversal. M0 lands the frame loop and ADR 0002's readback
+  primitive: `acquire_frame` (drawable + command buffer + render pass
+  cleared to the reference colour), `present` (commit, wait, present),
+  `read_pixels` (blit to a Shared buffer with 256-byte rows, de-strided
+  to `w*h*4`, BGRA — the Vulkan readback's channel order). Pipelines,
+  draws, textures and import return `NoBackend` until M1′–M4′.
+- `init_metal` — the Metal twin of `init` (distinct name: no overloads).
+- `Frame`'s box plumbing is backend-neutral; `FrameInner` gains a
+  Metal variant behind `metal` + macOS (no change to the Vulkan path).
+- **CI: macOS Apple Silicon self-hosted job** (`GOLDENWEEK_REQUIRE_METAL=1`)
+  — the readback tests run on real hardware, never pass without a device.
+- Probed on Hantaro (M5 Max): `MTLPixelFormatBGRA8Unorm` is 80 (not 115 —
+  an XR format); `MTLClearColor` is four `f64`; blit rows pitch to 256.
 
 ## [0.1.0] — 2026-11-29
 
