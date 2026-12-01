@@ -91,14 +91,28 @@ latter. Goldenweek never learns about DrawOps, scenes, or styles.
   (exact compute outputs sampled by approximately-verified rendering —
   whose tolerance, quarantined where; raised by the 2026-10-12 rabbit-hole
   report as the document to watch).
-- **Sync-hardening follow-up (pre-M1):** the back-to-back present
-  binary-semaphore LATENCY race (VUID-vkQueueSubmit-pSignalSemaphores-00067,
-  documented on `render_finished`) is fixed by a timeline-semaphore
-  refactor of the acquire/submit/present chain — tracked HERE (resolving
-  the dangling source-comment pointer noted by the 2026-10-12 report).
+- **Sync-hardening follow-up (pre-M1) — RESOLVED 2026-11-30:** the
+  back-to-back present binary-semaphore LATENCY race
+  (VUID-vkQueueSubmit-pSignalSemaphores-00067) is fixed by **one present
+  semaphore per swapchain image**: image `i`'s submit signals
+  `render_finished[i]` and image `i`'s present waits it, and the WSI does
+  not hand image `i` back for re-acquisition until that present was
+  processed — so "signal a still-pending signal" is unreachable by
+  construction.
+  The record matters as much as the fix: the long-planned
+  *timeline-semaphore refactor* was **not implementable**. Timelines
+  cannot be waited at present at all — `vkQueuePresentKHR`'s
+  `pWaitSemaphores` are binary-only
+  (VUID-vkQueuePresentKHR-pWaitSemaphores-03267) and `VkPresentInfoKHR`
+  carries no wait values — so a timeline can never be the semaphore the
+  presentation engine waits on. (Timelines remain the right tool for a
+  future multi-frame *submit* chain; Zunesha 0.3.1 will enable the device
+  feature for that.)
   The PERMANENT-strand variant of the same VUID was already fixed in the
   resize work (an empty drain submission consumes a dead present's
-  signal); only the latency race remains open.
+  signal). It is **not** dissolved by per-image semaphores — the strand is
+  a binary property — so that drain remains load-bearing, now indexed by
+  the frame's image.
 - Miriami is ideation; if its `GraphicsBackend` trait shape changes before
   code exists, only the adapter note above is affected — the device-level
   surface Goldenweek exposes is independent of DrawOp representation.

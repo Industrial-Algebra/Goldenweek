@@ -19,11 +19,10 @@
   substrate-first sequencing (Zunesha-Metal first) is the plan, not the
   achievement.
 - **One in-flight frame.** The synchronous present cycle caps
-  throughput; multi-frame overlap is a real change (timeline
-  semaphores, per-frame command pools), deliberately deferred.
-- **Present-mode latency.** The 00067 validation observable is a
-  present-vs-acquire race inherent to the current single-frame + FIFO
-  mode; the timeline-semaphore refactor is the fix, pending.
+  throughput; multi-frame overlap is a real change (per-frame command
+  pools, per-frame fences, and timeline semaphores for the *submit*
+  chain — they can order submissions, never the present wait), deliberately
+  deferred.
 - **Import is same-queue only.** Compute-queue → graphics-queue
   visibility (the full compute→render story) waits on Zunesha ADR 0005
   Phase 2 (M2).
@@ -42,3 +41,15 @@
   loop, VERIFY stage).
 - ~~Foreign-handle draws~~ — owner validation at every consume site.
 - ~~Opaque import trust boundary~~ — substrate `owns_buffer` (zunesha 0.3).
+- ~~Present-mode latency (`pSignalSemaphores-00067`)~~ — one present
+  semaphore **per swapchain image** (submit signals `render_finished[i]`,
+  present waits it): image `i` cannot be re-acquired until its previous
+  present was processed, so re-signalling a still-pending signal is
+  unreachable. The planned "timeline-semaphore refactor" was a dead end
+  and the record should say why: `vkQueuePresentKHR` wait semaphores are
+  **binary-only** (VUID-vkQueuePresentKHR-pWaitSemaphores-03267, and
+  `VkPresentInfoKHR` carries no wait values at all), so a timeline can
+  never be the semaphore the presentation engine waits on. The
+  failed-present strand — the same VUID in its permanent form — is a
+  binary property that survives, and the error-arm drain remains
+  load-bearing, now indexed per image.

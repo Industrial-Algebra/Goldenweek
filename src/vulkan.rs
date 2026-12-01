@@ -925,7 +925,10 @@ struct InitScratch<'a> {
     command_pool: Option<vk::CommandPool>,
     fence: Option<vk::Fence>,
     image_available: Option<vk::Semaphore>,
-    render_finished: Option<vk::Semaphore>,
+    /// One present semaphore per swapchain image — see
+    /// [`VulkanBackend::render_finished`]. Registered as each is created and
+    /// destroyed (all of them) if construction fails part-way.
+    render_finished: Vec<vk::Semaphore>,
     texture_set_layout: Option<vk::DescriptorSetLayout>,
 }
 
@@ -942,7 +945,7 @@ impl InitScratch<'_> {
         self.command_pool = None;
         self.fence = None;
         self.image_available = None;
-        self.render_finished = None;
+        self.render_finished.clear();
         self.texture_set_layout = None;
     }
 }
@@ -978,7 +981,7 @@ impl Drop for InitScratch<'_> {
             if let Some(sem) = self.image_available {
                 self.device.destroy_semaphore(sem, None);
             }
-            if let Some(sem) = self.render_finished {
+            for &sem in &self.render_finished {
                 self.device.destroy_semaphore(sem, None);
             }
             if let Some(pool) = self.command_pool {
@@ -1077,15 +1080,26 @@ pub struct VulkanBackend<'a> {
     graphics_queue_family: u32,
     /// Signalled when a swapchain image is acquired.
     image_available: vk::Semaphore,
-    /// Signalled when the frame's rendering is complete (present waits on it).
+    /// Signalled when a swapchain image's rendering is complete; that image's
+    /// present waits it.
     ///
-    /// Known limitation (validation-confirmed): back-to-back presents can
-    /// re-signal this binary semaphore before the presentation engine
-    /// consumed the previous signal (VUID-vkQueueSubmit-pSignalSemaphores-
-    /// 00067) — a narrow race pre-dating this backend. The proper fix is a
-    /// timeline-semaphore refactor of the acquire/submit/present chain;
-    /// tracked as a follow-up increment (see ROADMAP sequencing notes).
-    render_finished: vk::Semaphore,
+    /// **One binary semaphore per swapchain image**, indexed by image. This is
+    /// the structural fix for
+    /// VUID-vkQueueSubmit-pSignalSemaphores-00067 ("back-to-back presents
+    /// re-signal before the presentation engine consumed the previous
+    /// signal"), which a single shared semaphore could not avoid:
+    /// `render_finished[i]` is only signalled again from image `i`'s next
+    /// submit, and image `i` is only handed back by the WSI after its previous
+    /// present was processed — so "signalled while a previous signal is still
+    /// pending" is unreachable by construction, not merely unlikely.
+    ///
+    /// A *failed* present still strands `render_finished[i]` (a stopped binary
+    /// semaphore is a binary-semaphore property, and timelines cannot help:
+    /// `vkQueuePresentKHR`'s wait semaphores must be binary,
+    /// VUID-vkQueuePresentKHR-pWaitSemaphores-03267). The error-arm drain in
+    /// [`VulkanBackend::present`] therefore stays load-bearing, indexed the
+    /// same way.
+    render_finished: Vec<vk::Semaphore>,
 }
 
 impl Drop for VulkanBackend<'_> {
@@ -1186,7 +1200,9 @@ impl Drop for VulkanBackend<'_> {
             self.device.destroy_image(self.depth_image, None);
             self.device.free_memory(self.depth_memory, None);
             self.device.destroy_semaphore(self.image_available, None);
-            self.device.destroy_semaphore(self.render_finished, None);
+            for &sem in &self.render_finished {
+                self.device.destroy_semaphore(sem, None);
+            }
             self.device
                 .destroy_descriptor_set_layout(self.texture_set_layout, None);
             self.device.destroy_command_pool(self.command_pool, None);
@@ -1232,7 +1248,7 @@ impl<'a> VulkanBackend<'a> {
         };
 
         // Whether THIS invocation submitted (and therefore signaled
-        // render_finished): only then can a failed present strand the
+        // render_finished[index]): only then can a failed present strand the
         // signal and only then may the drain wait on it (round 10, P1).
         let submitted = !matches!(flush_state, NeedsSubmit::No);
 
@@ -1275,11 +1291,16 @@ impl<'a> VulkanBackend<'a> {
                     }
 
                     let wait_stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
+                    // Signal THIS image's own present semaphore (indexed by the
+                    // frame's image) — the structural 00067 fix: no other image's
+                    // present can be waiting on it, and this image cannot come
+                    // back for another submit until its present was processed.
+                    let render_finished = self.present_semaphore(index)?;
                     let submit = vk::SubmitInfo::default()
                         .wait_semaphores(std::slice::from_ref(&self.image_available))
                         .wait_dst_stage_mask(&wait_stages)
                         .command_buffers(std::slice::from_ref(&render.cmd))
-                        .signal_semaphores(std::slice::from_ref(&self.render_finished));
+                        .signal_semaphores(std::slice::from_ref(render_finished));
                     // Reset the fence only now — immediately before the submit that
                     // will signal it — so it is unsignalled for the shortest possible
                     // window (unobservable in the synchronous loop).
@@ -1305,8 +1326,10 @@ impl<'a> VulkanBackend<'a> {
 
                     let swapchains = [self.swapchain];
                     let indices = [index];
+                    // Wait the same image's semaphore this submit signalled
+                    // (binary — present waits are binary-only, VUID 03267).
                     let present_info = vk::PresentInfoKHR::default()
-                        .wait_semaphores(std::slice::from_ref(&self.render_finished))
+                        .wait_semaphores(std::slice::from_ref(render_finished))
                         .swapchains(&swapchains)
                         .image_indices(&indices);
                     self.swapchain_fn
@@ -1471,7 +1494,7 @@ impl<'a> VulkanBackend<'a> {
             command_pool: None,
             fence: None,
             image_available: None,
-            render_finished: None,
+            render_finished: Vec::new(),
             texture_set_layout: None,
         };
 
@@ -1663,9 +1686,17 @@ impl<'a> VulkanBackend<'a> {
         let image_available = unsafe { logical.create_semaphore(&semaphore_ci, None) }
             .map_err(|e| GraphicsError::InitFailed(format!("vkCreateSemaphore: {e}")))?;
         scratch.image_available = Some(image_available);
-        let render_finished = unsafe { logical.create_semaphore(&semaphore_ci, None) }
-            .map_err(|e| GraphicsError::InitFailed(format!("vkCreateSemaphore: {e}")))?;
-        scratch.render_finished = Some(render_finished);
+        // One present semaphore per swapchain image (see the field docs):
+        // image i's submit signals `render_finished[i]`, image i's present
+        // waits it, so the semaphore is never re-signalled while a previous
+        // signal is still pending — the 00067 state.
+        let mut render_finished = Vec::with_capacity(images.len());
+        for _ in &images {
+            let sem = unsafe { logical.create_semaphore(&semaphore_ci, None) }
+                .map_err(|e| GraphicsError::InitFailed(format!("vkCreateSemaphore: {e}")))?;
+            scratch.render_finished.push(sem);
+            render_finished.push(sem);
+        }
 
         // Construction succeeded: disarm the cleanup guard (its Drop must
         // not destroy what Self now owns), then hand everything over.
@@ -2235,7 +2266,7 @@ impl<'a> VulkanBackend<'a> {
             command_pool: None,
             fence: None,
             image_available: None,
-            render_finished: None,
+            render_finished: Vec::new(),
             // The texture set layout is owned by the backend and survives
             // swapchain recreation — the scratch never destroys it.
             texture_set_layout: None,
@@ -2397,6 +2428,23 @@ impl<'a> VulkanBackend<'a> {
             new_framebuffers.push(fb);
         }
 
+        // Per-image present semaphores are swapchain-image resources, so they
+        // are rebuilt with the images (the original contract's "swapchain init
+        // + recreate rebuild" point): the old array is destroyed with the old
+        // swapchain below, the new one is created here and committed with the
+        // rest of the replacement. A failure before the commit leaves the old
+        // array intact and the new ones destroyed by the scratch guard.
+        let mut new_semaphores: Vec<vk::Semaphore> = Vec::with_capacity(images.len());
+        let semaphore_ci = vk::SemaphoreCreateInfo::default();
+        for _ in &images {
+            let sem =
+                unsafe { self.device.create_semaphore(&semaphore_ci, None) }.map_err(|e| {
+                    GraphicsError::InitFailed(format!("vkCreateSemaphore (recreate): {e}"))
+                })?;
+            scratch.render_finished.push(sem);
+            new_semaphores.push(sem);
+        }
+
         // All steps succeeded — the scratch guard is disarmed, the old
         // extent-sized objects are destroyed, and the new state lands.
         scratch.disarm();
@@ -2407,6 +2455,9 @@ impl<'a> VulkanBackend<'a> {
             }
             for &view in &self.image_views {
                 self.device.destroy_image_view(view, None);
+            }
+            for &sem in &self.render_finished {
+                self.device.destroy_semaphore(sem, None);
             }
             self.device.destroy_image_view(self.depth_view, None);
             self.device.destroy_image(self.depth_image, None);
@@ -2425,6 +2476,7 @@ impl<'a> VulkanBackend<'a> {
         self.depth_memory = new_depth_memory;
         self.depth_view = new_depth_view;
         self.framebuffers = new_framebuffers;
+        self.render_finished = new_semaphores;
         Ok(())
     }
 
@@ -3863,6 +3915,24 @@ impl<'a> VulkanBackend<'a> {
         Ok(())
     }
 
+    /// The present semaphore for `index`'s swapchain image.
+    ///
+    /// NOT a queue operation and not a lock: it only indexes the per-image
+    /// array (the CALLER-LOCKS contract forbids self-locking helpers, not pure
+    /// lookups). The array is one-per-image by construction, and `index` comes
+    /// from an acquire, so the error arm here is a defence-in-depth
+    /// invariant check rather than an expected path.
+    fn present_semaphore(&self, index: u32) -> std::result::Result<&vk::Semaphore, GraphicsError> {
+        self.render_finished
+            .get(index as usize)
+            .ok_or_else(|| GraphicsError::InvalidDraw {
+                message: format!(
+                    "image index {index} has no present semaphore ({} swapchain images)",
+                    self.render_finished.len()
+                ),
+            })
+    }
+
     /// Finish, submit, and display `frame`, then block until it is safe to
     /// acquire the next frame.
     ///
@@ -3905,28 +3975,36 @@ impl<'a> VulkanBackend<'a> {
                 self.drain_buffer_retention();
             }
             Err(e) => {
-                // Drain ONLY when this invocation signaled render_finished
-                // (Record/Ended paths): a Flushed-entry present (readback
-                // flush already ran) never signaled it — waiting there is
-                // an unsignaled-semaphore wait (VUID 03238) that hangs
-                // forever (round 10, P1).
+                // Drain ONLY when this invocation signaled this image's
+                // present semaphore (Record/Ended paths): a Flushed-entry
+                // present (readback flush already ran) never signaled it —
+                // waiting there is an unsignaled-semaphore wait (VUID 03238)
+                // that hangs forever (round 10, P1).
                 if submitted {
-                    // The submit that would have waited render_finished already
-                    // ran and signaled it; the failed present never consumes it.
-                    // A later present would signal the STILL-signaled semaphore
-                    // — VUID 00067 as a permanent strand, not the documented
-                    // back-to-back latency race (round 9, P1). The fence has
-                    // been waited, so the signal is complete: an empty
-                    // submission waiting on it drains deterministically.
+                    // The submit that would have waited render_finished[index]
+                    // already ran and signaled it; the failed present never
+                    // consumes it. A later submit for THIS image would signal
+                    // the STILL-signaled semaphore — VUID 00067 as a permanent
+                    // strand, not the back-to-back latency race (round 9, P1).
+                    // Per-image semaphores bound the strand to one image's
+                    // cycle (no other image can re-signal it), but they do not
+                    // remove it: the image comes back to the pool when the
+                    // next acquire recovers it, and its next submit would
+                    // re-signal a stopped semaphore. So the drain stays —
+                    // indexed to this image, which is the only semaphore this
+                    // frame is allowed to have signaled. The fence has been
+                    // waited, so the signal is complete: an empty submission
+                    // waiting on it drains deterministically.
                     // The drain SUBMITS — covered by present's whole-body
                     // guard (round 13 consolidation; the round-12 site was
                     // bare after round 10's narrowing). The poison call in
                     // the error path below runs under the same guard —
                     // queue→retention, the established order.
+                    let render_finished = self.present_semaphore(index)?;
                     unsafe {
                         let wait_stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
                         let drain = vk::SubmitInfo::default()
-                            .wait_semaphores(std::slice::from_ref(&self.render_finished))
+                            .wait_semaphores(std::slice::from_ref(render_finished))
                             .wait_dst_stage_mask(&wait_stages);
                         let drained = self
                             .device
@@ -4581,6 +4659,140 @@ mod tests {
             let frame = backend.acquire_frame().expect("acquire_frame");
             backend.present(frame).expect("present");
             println!("frame {i} acquired + presented");
+        }
+    }
+
+    /// Back-to-back present stress — the 00067 window, kept exercised.
+    ///
+    /// (Named `present_stress_timeline` in the plan contract before amendment
+    /// r1 chose the per-image mechanism; the env var and the intent are
+    /// unchanged.)
+    ///
+    /// `GW_PRESENT_STRESS=<N>` presents N frames in a tight acquire → present
+    /// loop **without readback** (the fast path — exactly the window in which
+    /// frame *n*'s present is still in flight when frame *n+1* is submitted).
+    /// Self-skips when the variable is unset, so the default suite's runtime
+    /// stays bounded; the layers gate runs it with an explicit N.
+    ///
+    /// What it exercises now: back-to-back presents cycle the swapchain's
+    /// images, and each image's own `render_finished[i]` binary semaphore can
+    /// only be re-signalled from image i's *next* submit — which requires
+    /// re-acquiring image i, which the WSI only allows after image i's
+    /// previous present was processed. N ≥ ~50 walks the whole image cycle
+    /// repeatedly, which is precisely the ordering the fix relies on.
+    ///
+    /// History (the documented RED): with ONE binary `render_finished` for the
+    /// single frame slot, this loop could re-signal the semaphore before the
+    /// presentation engine consumed the previous signal
+    /// (VUID-vkQueueSubmit-pSignalSemaphores-00067) — layer-observable only,
+    /// flaky by nature, and the v0.1.0 accepted baseline. The one-semaphore
+    /// version still passes here on this rig (the race is narrow and Mesa's
+    /// headless WSI consumes quickly), so the test's value is the layer gate:
+    /// on the shared-semaphore shape it is the only detector.
+    #[test]
+    #[serial]
+    fn present_stress_per_image() {
+        let Some(frames) = std::env::var("GW_PRESENT_STRESS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|n| *n > 0)
+        else {
+            eprintln!("skipping present stress: set GW_PRESENT_STRESS=<N> to run it");
+            return;
+        };
+        let Some(ctx) = rig() else { return };
+        let backend = ctx.backend();
+        // No draws, no readback: acquire → present is the whole loop, which
+        // keeps the present-vs-acquire window as tight as it gets.
+        for i in 0..frames {
+            let frame = backend
+                .acquire_frame()
+                .unwrap_or_else(|e| panic!("acquire {i}/{frames}: {e}"));
+            backend
+                .present(frame)
+                .unwrap_or_else(|e| panic!("present {i}/{frames}: {e}"));
+        }
+        println!("presented {frames} back-to-back frames without readback");
+    }
+
+    /// One present semaphore per swapchain image, and each present waits its
+    /// OWN image's semaphore.
+    ///
+    /// `render_finished[i]` signalled by image i's submit and waited by image
+    /// i's present is the whole 00067 argument: the semaphore can only be
+    /// re-signalled when image i comes back around, and image i only comes
+    /// back after its previous present was processed. A single shared
+    /// semaphore (the pre-fix shape) is what let two presents in flight
+    /// target the same pending signal — so the array's *arity* is the
+    /// invariant this test pins, cheaply and without needing layers.
+    #[test]
+    #[serial]
+    fn present_semaphores_are_per_image() {
+        let Some(ctx) = rig() else { return };
+        let backend = ctx.backend();
+        let images = backend.image_count() as usize;
+        assert_eq!(
+            backend.render_finished.len(),
+            images,
+            "one present semaphore per swapchain image"
+        );
+        // Distinct handles: image i's semaphore must not be shared with any
+        // other image.
+        let mut seen = std::collections::HashSet::new();
+        for &sem in &backend.render_finished {
+            assert!(
+                seen.insert(sem.as_raw()),
+                "render_finished entries must be distinct semaphores"
+            );
+        }
+        // Walk more frames than there are images so the loop cycles the
+        // whole array (each present waits its own image's semaphore).
+        let mut indices = Vec::new();
+        for i in 0..(images + 2) {
+            let frame = backend.acquire_frame().expect("acquire");
+            indices.push(frame.peek_index().expect("frame index"));
+            backend.present(frame).expect("present");
+            println!("frame {i} presented via render_finished[{:?}]", indices[i]);
+        }
+        let distinct: std::collections::HashSet<u32> = indices.iter().copied().collect();
+        assert!(
+            distinct.len() >= 2,
+            "expected the loop to cycle images, saw {indices:?}"
+        );
+    }
+
+    /// Recreating the swapchain rebuilds the per-image present semaphores: the
+    /// old array dies with the old images and the new one matches the new
+    /// image count, with the frame loop still presenting cleanly afterwards.
+    #[test]
+    #[serial]
+    fn recreate_rebuilds_present_semaphores() {
+        let Some(ctx) = rig() else { return };
+        let mut backend = ctx.backend();
+        let before: Vec<u64> = backend.render_finished.iter().map(|s| s.as_raw()).collect();
+        backend
+            .recreate_swapchain(Some((96, 96)))
+            .expect("recreate_swapchain");
+        let after: Vec<u64> = backend.render_finished.iter().map(|s| s.as_raw()).collect();
+        assert_eq!(
+            after.len(),
+            backend.image_count() as usize,
+            "one present semaphore per NEW swapchain image"
+        );
+        assert_eq!(
+            after.len(),
+            before.len(),
+            "same count policy, fresh handles"
+        );
+        // Fresh handles: the pre-recreate array was destroyed with the old
+        // swapchain's images (a reused handle would be a double-own).
+        assert!(
+            after.iter().all(|h| !before.contains(h)),
+            "per-image semaphores must be rebuilt, not reused across swapchains"
+        );
+        for _ in 0..(backend.image_count() + 1) {
+            let frame = backend.acquire_frame().expect("acquire after recreate");
+            backend.present(frame).expect("present after recreate");
         }
     }
 

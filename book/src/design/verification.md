@@ -12,9 +12,16 @@ Every change runs, on both feature configurations:
 - full test suite (Vulkan tests serialised; headless-verification rigs
   per ADR 0002),
 - **Vulkan validation layers with zero findings** — the accepted
-  baseline is a documented pair (a present-mode latency race, 00067,
-  flaky by nature) plus deliberately-leaked-buffer observables (05137)
-  in teardown tests,
+  baseline is the deliberately-leaked-buffer observables (05137) in
+  teardown tests. The one-time present-mode latency race
+  (VUID-vkQueueSubmit-pSignalSemaphores-00067) is **no longer accepted**:
+  one present semaphore per swapchain image makes its state unreachable,
+  so its *presence* is now a finding. (The failed-present strand — the
+  same VUID in its permanent form — is still a real binary-semaphore
+  state; it is handled by the error-arm drain, indexed per image, and
+  the drain's own failure modes are covered by the recovery tests.
+  Timeline semaphores cannot retire it: `vkQueuePresentKHR` wait
+  semaphores must be binary, VUID-vkQueuePresentKHR-pWaitSemaphores-03267.),
 - clippy `-D warnings` (including `--all-features`),
 - rustdoc `-D warnings`, fmt, both examples.
 
