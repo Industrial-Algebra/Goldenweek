@@ -12,9 +12,10 @@ categories = ["hardware-support", "rendering", "rendering::graphics-api"]
 [features]
 default = []
 # v0.1 ships the trait + opaque-handle surface, a NoBackend stub, and the
-# complete Vulkan backend over the shared Zunesha substrate. Metal lands
-# post-v0.1, substrate-first (Zunesha-Metal precedes Goldenweek-Metal).
-metal = []
+# complete Vulkan backend over the shared Zunesha substrate. The Metal
+# backend has landed on the Zunesha-Metal substrate (M0: frame loop +
+# readback; pipelines/draw land M1′–M2′).
+metal = ["dep:objc", "dep:zunesha", "zunesha/metal"]
 vulkan = ["dep:ash", "dep:zunesha", "zunesha/vulkan"]
 
 [dependencies]
@@ -27,7 +28,14 @@ naga = { version = "27", features = ["wgsl-in", "spv-out", "msl-out"] }
 # Vulkan backend (Linux / Windows): raw FFI via ash, device via the shared
 # Zunesha substrate. The backend borrows the Zunesha device (cloned handles) —
 # it does not own it, since the device is shared with Borsalino (ADR 0001).
-# Metal (macOS) lands later via objc.
+# Metal backend (macOS): objc FFI over the same Zunesha substrate. The
+# backend has landed — M0 ships the frame loop and the ADR 0002 readback
+# primitive (pipelines/draw land M1′–M2′).
+[target.'cfg(target_os = "macos")'.dependencies]
+objc = { version = "0.2", optional = true }
+zunesha = { version = "0.3", optional = true }
+
+# Vulkan backend (Linux / Windows).
 [target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
 ash = { version = "0.38", optional = true }
 zunesha = { version = "0.3", optional = true }

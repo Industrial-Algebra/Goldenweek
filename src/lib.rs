@@ -33,7 +33,7 @@
 //!
 //! | Feature  | Platform       | Status (v0.1)                                          |
 //! |----------|----------------|--------------------------------------------------------|
-//! | `metal`  | macOS          | 🚧 pending Zunesha-Metal (substrate-first)              |
+//! | `metal`  | macOS          | 🚧 frame loop + readback (M0); pipelines/draw land M1′–M2′  |
 //! | `vulkan` | Linux, Windows | ✅ swapchain · pipeline · draw · verified readback     |
 //!
 //! v0.1 ships the [`GraphicsBackend`] trait, the opaque handle types, and a
@@ -43,7 +43,9 @@
 //!
 //! ## Status
 //!
-//! Pre-release. The trait surface is stabilising; backends land in v0.2.
+//! Pre-release. The trait surface is stabilising. The Vulkan backend is
+//! complete; the Metal backend is landing in milestones (M0: frame loop +
+//! readback).
 
 #![warn(missing_docs)]
 #![warn(clippy::all)]
@@ -53,6 +55,9 @@ mod frame;
 
 #[cfg(all(feature = "vulkan", not(target_os = "macos")))]
 pub mod vulkan;
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub mod metal;
 
 pub use error::{GraphicsError, Result};
 pub use frame::Frame;
@@ -770,6 +775,24 @@ pub fn init<'a>(
     surface: SurfaceHandle,
 ) -> Result<vulkan::VulkanBackend<'a>> {
     vulkan::VulkanBackend::new(device, surface)
+}
+
+/// Construct the Metal render backend over a borrowed Zunesha device and an
+/// external `CAMetalLayer` surface.
+///
+/// The Metal twin of the `init` above (distinct name: Rust has no
+/// overloads; `init` itself is Vulkan-gated and does not exist on macOS,
+/// so it is named in prose rather than linked). The device is borrowed
+/// (shared with Borsalino); the surface is caller-owned and must have been
+/// created on the same `MTLDevice` as `device.raw_device()` — validated by
+/// the constructor, which refuses with [`GraphicsError::InitFailed`] on
+/// mismatch.
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub fn init_metal<'a>(
+    device: &'a zunesha::metal::MetalDevice,
+    surface: SurfaceHandle,
+) -> Result<metal::MetalBackend<'a>> {
+    metal::MetalBackend::new(device, surface)
 }
 
 /// Reusable WGSL shaders for Goldenweek examples and first backend slices.
