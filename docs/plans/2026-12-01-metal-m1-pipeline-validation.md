@@ -164,9 +164,14 @@ Metal's `compile_render_pipeline` calls the **same** functions — the
 first (arity/stride/duplicates), then `vertex_stage_input_locations` and the
 exact-set comparison, then — and only then — any Metal work. Mismatch →
 `GraphicsError::InvalidArgument { message }` with Vulkan's message text
-(**drop the `(VUID Input-07904)` suffix on Metal** — it cites the Vulkan spec;
-the Metal message ends at the binding set). Checked before any GPU work, so a
-bad pipeline costs no compilation.
+minus its `(VUID Input-07904)` suffix — the Metal message ends at the binding
+set. (Review r2 of Phase A, P3: the suffix goes not merely because it cites
+another API's spec, but because the exact-set check is **stricter than that
+VUID** — 07904 forbids a shader input the bindings don't describe; the
+converse half, a binding with no shader input, is Goldenweek's own dead-data
+rule. Metal has no named equivalent either way. State the rule as ours, not
+as a spec citation.) Checked before any GPU work, so a bad pipeline costs no
+compilation.
 
 **D3 — Vertex descriptor from the bindings, never from the shader.**
 `MTLVertexDescriptor.layouts[i]` ← `stride` from `VertexBindingLayout` (the
