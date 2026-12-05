@@ -55,8 +55,7 @@ use crate::frame::{Frame, FrameInner};
 use crate::reflect::{validate_vertex_bindings, vertex_stage_input_locations};
 use crate::{
     CullMode, FilterMode, GpuBuffer, GraphicsError, PipelineConfig, RenderPipeline, Result,
-    SurfaceHandle, Texture, TextureDesc, Topology, VertexBindingLayout, VertexFormat,
-    VertexInputRate,
+    SurfaceHandle, Texture, TextureDesc, Topology, VertexFormat, VertexInputRate,
 };
 use zunesha::Device;
 
