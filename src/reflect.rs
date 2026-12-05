@@ -5,11 +5,15 @@
 //!
 //! Extracted from `vulkan.rs` (where it was written and review-hardened
 //! through the Vulkan M3 rounds) so the Metal backend enforces the **same**
-//! rules with the **same** code: the exact-set location check
-//! (VUID-VkGraphicsPipelineCreateInfo-Input-07904 on Vulkan; an
-//! `MTLRenderPipelineState` validation failure on Metal — opaque, which is
-//! precisely why the pre-check earns its keep on both). Depends on nothing
-//! but `naga`, `GraphicsError`, and std.
+//! rules with the **same** code. The location check is an **exact set** match,
+//! which is deliberately STRICTER than the Vulkan spec:
+//! VUID-VkGraphicsPipelineCreateInfo-Input-07904 requires only that every
+//! shader input location is described by a vertex attribute (no input left
+//! undescribed). The converse half — a binding with no shader input is dead
+//! data — is Goldenweek's own rule, not the VUID's. Metal has no equivalent
+//! named requirement at all: an `MTLRenderPipelineState` validation failure
+//! is opaque, which is precisely why the explicit pre-check earns its keep on
+//! both backends. Depends on nothing but `naga`, `GraphicsError`, and std.
 
 // Phase A of M1′ ships this module with only the Vulkan backend calling it;
 // under `--features metal` (macOS) the Metal caller is Phase B (one PR later).
@@ -21,10 +25,10 @@ use crate::error::{GraphicsError, Result};
 use crate::{VertexBindingLayout, VertexInputRate};
 
 /// The @location inputs of a vertex stage, parsed via naga (VERIFY fix
-/// for VUID-VkGraphicsPipelineCreateInfo-Input-07904: the pipeline is
-/// spec-invalid if the shader declares an input location the vertex
-/// bindings do not describe, and vice versa — the exact-set match below
-/// mirrors what the validation layer checks at pipeline creation).
+/// for VUID-VkGraphicsPipelineCreateInfo-Input-07904, which forbids a shader
+/// input the vertex bindings do not describe — plus our stricter converse,
+/// a binding with no shader input, which is dead data: the exact-set match
+/// below enforces both halves; the validation layer only checks the first).
 #[cfg_attr(feature = "metal", allow(dead_code))] // Phase A interim; Phase B removes
 pub(crate) fn vertex_stage_input_locations(
     entry: &str,
