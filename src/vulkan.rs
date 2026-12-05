@@ -52,6 +52,7 @@ use ash::vk::Handle;
 use ash::{Entry, ext, khr, vk};
 
 use crate::frame::{Frame, FrameInner};
+use crate::reflect::{validate_vertex_bindings, vertex_stage_input_locations};
 use crate::{
     CullMode, FilterMode, GpuBuffer, GraphicsError, PipelineConfig, RenderPipeline, Result,
     SurfaceHandle, Texture, TextureDesc, Topology, VertexBindingLayout, VertexFormat,
@@ -75,75 +76,6 @@ fn stage_name(stage: naga::ShaderStage) -> &'static str {
 /// Parses, validates, and lowers via naga. The entry point is selected in the
 /// backend pass ([`naga::back::spv::PipelineOptions`]), so a missing entry
 /// name is reported here rather than by the driver.
-/// The @location inputs of a vertex stage, parsed via naga (VERIFY fix
-/// for VUID-VkGraphicsPipelineCreateInfo-Input-07904: the pipeline is
-/// spec-invalid if the shader declares an input location the vertex
-/// bindings do not describe, and vice versa — the exact-set match below
-/// mirrors what the validation layer checks at pipeline creation).
-fn vertex_stage_input_locations(
-    entry: &str,
-    source: &str,
-) -> Result<std::collections::BTreeSet<u32>> {
-    let mut frontend = naga::front::wgsl::Frontend::new();
-    let module = frontend
-        .parse(source)
-        .map_err(|e| GraphicsError::CompileFailed {
-            stage: "vertex",
-            entry: entry.into(),
-            message: e.emit_to_string(source),
-        })?;
-    let mut locations = std::collections::BTreeSet::new();
-    for ep in &module.entry_points {
-        if ep.stage != naga::ShaderStage::Vertex || ep.name != entry {
-            continue;
-        }
-        for arg in ep.function.arguments.iter() {
-            match &arg.binding {
-                // Directly bound argument: `@location(0) p: vec2<f32>`.
-                Some(naga::Binding::Location { location, .. }) => {
-                    locations.insert(*location);
-                }
-                // Struct-input argument (standard WGSL idiom): the
-                // locations live on the struct's members — recursive,
-                // nested structs included (r1 P1-1).
-                None => collect_struct_locations(
-                    &module,
-                    arg.ty,
-                    &mut locations,
-                    &mut std::collections::HashSet::new(),
-                ),
-                // @builtin(...) inputs are not vertex attributes.
-                Some(naga::Binding::BuiltIn(_)) => {}
-            }
-        }
-    }
-    Ok(locations)
-}
-
-/// Collects @location bindings from a (possibly nested) struct type's
-/// members. `seen` guards against cyclic type references (naga validates
-/// against these, but reflection stays defensive).
-fn collect_struct_locations(
-    module: &naga::Module,
-    ty: naga::Handle<naga::Type>,
-    out: &mut std::collections::BTreeSet<u32>,
-    seen: &mut std::collections::HashSet<naga::Handle<naga::Type>>,
-) {
-    if !seen.insert(ty) {
-        return;
-    }
-    if let naga::TypeInner::Struct { members, .. } = &module.types[ty].inner {
-        for member in members {
-            match &member.binding {
-                Some(naga::Binding::Location { location, .. }) => {
-                    out.insert(*location);
-                }
-                _ => collect_struct_locations(module, member.ty, out, seen),
-            }
-        }
-    }
-}
-
 fn compile_stage(entry: &str, source: &str, stage: naga::ShaderStage) -> Result<Vec<u32>> {
     let mut frontend = naga::front::wgsl::Frontend::new();
     let module = frontend
@@ -214,70 +146,6 @@ fn to_vk_input_rate(rate: VertexInputRate) -> vk::VertexInputRate {
         VertexInputRate::Vertex => vk::VertexInputRate::VERTEX,
         VertexInputRate::Instance => vk::VertexInputRate::INSTANCE,
     }
-}
-
-/// Validate a pipeline's vertex-input bindings (M3).
-///
-/// The rules `compile_render_pipeline` enforces BEFORE any GPU work, as
-/// `InvalidArgument`:
-///
-/// - at most ONE `Vertex`-rate and at most ONE `Instance`-rate binding —
-///   the v0.1 draw arity (one vertex stream + one instance stream per
-///   draw); the list TYPE is the future multi-stream surface;
-/// - attribute `location`s unique across the whole list — WGSL input
-///   locations are global, not per binding;
-/// - a binding that declares attributes must declare a non-zero `stride`
-///   (an element layout has no meaning without an element size).
-///
-/// An empty list keeps the historical no-vertex-input meaning (the
-/// stride-0 pipelines from before M3).
-fn validate_vertex_bindings(bindings: &[VertexBindingLayout]) -> Result<()> {
-    let mut vertex_rate = 0usize;
-    let mut instance_rate = 0usize;
-    let mut locations = std::collections::HashSet::new();
-    for (index, binding) in bindings.iter().enumerate() {
-        match binding.rate {
-            VertexInputRate::Vertex => vertex_rate += 1,
-            VertexInputRate::Instance => instance_rate += 1,
-        }
-        if binding.stride == 0 && !binding.attributes.is_empty() {
-            return Err(GraphicsError::InvalidArgument {
-                message: format!(
-                    "vertex binding {index} declares {} attribute(s) but stride 0 — \
-                     a binding with no element size cannot describe an attribute layout",
-                    binding.attributes.len()
-                ),
-            });
-        }
-        for attribute in &binding.attributes {
-            if !locations.insert(attribute.location) {
-                return Err(GraphicsError::InvalidArgument {
-                    message: format!(
-                        "vertex attribute location {} is declared more than once — \
-                         WGSL input locations are global across bindings",
-                        attribute.location
-                    ),
-                });
-            }
-        }
-    }
-    if vertex_rate > 1 {
-        return Err(GraphicsError::InvalidArgument {
-            message: format!(
-                "{vertex_rate} Vertex-rate vertex bindings declared — v0.1 draw arity \
-                 allows at most one (the bindings list is the future multi-stream surface)"
-            ),
-        });
-    }
-    if instance_rate > 1 {
-        return Err(GraphicsError::InvalidArgument {
-            message: format!(
-                "{instance_rate} Instance-rate vertex bindings declared — v0.1 draw arity \
-                 allows at most one instance stream per draw"
-            ),
-        });
-    }
-    Ok(())
 }
 
 /// Map [`CompareOp`](crate::CompareOp) to Vulkan compare ops.

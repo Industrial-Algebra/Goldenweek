@@ -59,6 +59,19 @@ pub mod vulkan;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 pub mod metal;
 
+/// Backend-neutral reflection + vertex-layout validation (`M1′`).
+///
+/// Compiled whenever a backend module is — Vulkan on Linux, Metal on macOS —
+/// so its tests run on both CI platforms and the four-config matrix never
+/// carries a missing import. (Phase A, this PR: only `vulkan.rs` calls it; the
+/// Metal caller lands in Phase B. `src/reflect.rs` carries a scoped
+/// dead-code allowance on the three functions for exactly that interim.)
+#[cfg(any(
+    all(feature = "vulkan", not(target_os = "macos")),
+    all(feature = "metal", target_os = "macos")
+))]
+mod reflect;
+
 pub use error::{GraphicsError, Result};
 pub use frame::Frame;
 
