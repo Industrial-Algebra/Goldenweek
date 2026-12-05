@@ -520,9 +520,21 @@ fn create_buffer<T: bytemuck::Pod>(&self, data: &[T]) -> Result<crate::GpuBuffer
 ```
 
 `GpuBuffer::len()` reports the **payload** length — which is now also the
-allocation length, since no padding happens. Check `BufferCreationFailed`'s
-exact field name against `src/error.rs` before using it (it is `message` at
-`develop`).
+allocation length, since no padding happens.
+
+**Exact error-variant fields at `develop` `77b664b` (no lookup needed):**
+`CompileFailed { stage: &'static str, entry: String, message: String }`,
+`PipelineFailed { message: String }`, `BufferCreationFailed { message: String }`,
+`InvalidArgument { message: String }`. Hence `stage_name()` returns
+`&'static str` (the `stage` field demands it).
+
+**One pre-existing bug to fix in Phase B (one word, same PR, called out in
+its body):** `BufferCreationFailed`'s `#[error(...)]` on `develop` reads
+*"frame acquisition failed: {message}"* — a copy-paste from `AcquireFailed`.
+Phase B constructs this variant for the first time on Metal
+(`newBufferWithLength returned null`), and "frame acquisition failed" would
+mislead. Change the attribute text to `"buffer creation failed: {message}"`.
+No other variant is touched.
 
 ## `.github/workflows/ci.yml` (exact — in the macOS job's `env:`)
 
