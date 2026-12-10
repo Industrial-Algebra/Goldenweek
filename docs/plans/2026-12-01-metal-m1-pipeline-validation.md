@@ -31,8 +31,28 @@ Not in M1′: `draw` (M2′ — needs the render encoder, depth, blend), texture
 
 ## Probed facts (Hantaro, 2026-12-01 — do not re-derive; trust these)
 
+> **RECORD — corrections found in Phase B (verified by header; see PR #25).**
+> The enum tables, the naga-27 API shape, the `@location → [[attribute(N)]]`
+> identity, the NSString trap, and "no padding" below WERE observed and
+> stand. The **object-model** claims were NOT — they were written from
+> memory under this same heading, and five were wrong:
+> `MTLVertexAttributeDescriptor` has **no `attributeIndex` property** (the
+> array slot is the index); the layout/attribute descriptors have **no class
+> factories** (their arrays vend them via `objectAtIndexedSubscript:`, and
+> take `setObject:atIndexedSubscript:`, not `atIndex:`); **`cullMode` is
+> render-encoder state**, not pipeline-descriptor state (M2′'s `draw`);
+> `inputPrimitiveTopology` takes **`MTLPrimitiveTopologyClass`** (0–3), not
+> `MTLPrimitiveType`; and class factories are **+0** (pool-owned — releasing
+> one SIGSEGVs at drain), which M0's code already relied on. Also,
+> `BufferCreationFailed`'s `#[error]` was already correct at this base. The
+> implementation follows the headers. Lesson recorded as invariant 6 in the
+> arc handoff: every selector and property named as a fact gets grepped from
+> the header first. The Phase B code blocks below are kept as the record of
+> what was dispatched, **not** as a reference — read `src/metal.rs`.
+
 Established by `/tmp/m1probe` (naga 27.0.3 + objc 0.2 against the M5's Metal
-3.1 device) **before** this contract. Every one was observed, not inferred.
+3.1 device) **before** this contract. The enum/API/identity items were
+observed, not inferred.
 
 ### naga 27 MSL writer — the exact API (it differs from older naga)
 
