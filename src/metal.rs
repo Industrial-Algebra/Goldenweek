@@ -237,7 +237,11 @@ fn to_mtl_cull_mode(c: crate::CullMode) -> usize {
 /// WGSL → MSL via naga, for one stage. The entry point is passed through
 /// `PipelineOptions` — that is what makes naga emit `[[vertex]]` /
 /// `[[fragment]]` and the `[[attribute(N)]]` mapping (probed: identity).
-fn compile_stage_to_msl(entry: &str, source: &str, stage: naga::ShaderStage) -> Result<String> {
+fn compile_stage_to_msl(
+    entry: &str,
+    source: &str,
+    stage: naga::ShaderStage,
+) -> Result<(String, String)> {
     let mut frontend = naga::front::wgsl::Frontend::new();
     let module = frontend
         .parse(source)
@@ -264,13 +268,33 @@ fn compile_stage_to_msl(entry: &str, source: &str, stage: naga::ShaderStage) -> 
         entry_point: Some((stage, entry.to_string())),
         ..Default::default()
     };
-    let (msl, _) = naga::back::msl::write_string(&module, &info, &options, &pipeline_options)
-        .map_err(|e| GraphicsError::CompileFailed {
+    let (msl, translation) =
+        naga::back::msl::write_string(&module, &info, &options, &pipeline_options).map_err(
+            |e| GraphicsError::CompileFailed {
+                stage: stage_name(stage),
+                entry: entry.into(),
+                message: format!("MSL lowering: {e:?}"),
+            },
+        )?;
+    // naga RENAMES entry points whose WGSL name is reserved in MSL — `vertex`
+    // becomes `vertex_`, `main` becomes `main_` (probed; review r1 P1). With
+    // `PipelineOptions.entry_point` set, naga emits EXACTLY that one entry
+    // point, so `entry_point_names` has one element — index 0 — regardless of
+    // how many entry points the module declares (probed: a 2-entry module
+    // requesting the 2nd gives names = [Ok("second")]; indexing by the
+    // module position would miss). The WGSL name stays in diagnostics; only
+    // `newFunctionWithName:` uses the translated one.
+    let msl_entry = translation
+        .entry_point_names
+        .first()
+        .and_then(|r| r.as_ref().ok())
+        .map(std::string::ToString::to_string)
+        .ok_or_else(|| GraphicsError::CompileFailed {
             stage: stage_name(stage),
             entry: entry.into(),
-            message: format!("MSL lowering: {e:?}"),
+            message: "naga did not translate this entry point (missing bindings?)".into(),
         })?;
-    Ok(msl)
+    Ok((msl, msl_entry))
 }
 
 /// Human stage name for error reporting.
@@ -296,16 +320,17 @@ unsafe fn compile_function(
     source: &str,
     stage: naga::ShaderStage,
 ) -> Result<*mut c_void> {
-    let msl = compile_stage_to_msl(entry, source, stage)?;
+    let (msl, msl_entry) = compile_stage_to_msl(entry, source, stage)?;
     let source_c = CString::new(msl).map_err(|_| GraphicsError::CompileFailed {
         stage: stage_name(stage),
         entry: entry.into(),
         message: "the emitted MSL contains an interior NUL byte".into(),
     })?;
-    let entry_c = CString::new(entry).map_err(|_| GraphicsError::CompileFailed {
+    // The MSL-facing name (naga's translation of `entry`), NUL-terminated.
+    let entry_c = CString::new(msl_entry.as_str()).map_err(|_| GraphicsError::CompileFailed {
         stage: stage_name(stage),
         entry: entry.into(),
-        message: "the entry point name contains an interior NUL byte".into(),
+        message: "the translated entry point name contains an interior NUL byte".into(),
     })?;
     objc::rc::autoreleasepool(|| unsafe {
         let ns_source: *mut Object =
@@ -766,6 +791,14 @@ impl crate::GraphicsBackend for MetalBackend<'_> {
 
     fn create_buffer<T: bytemuck::Pod>(&self, data: &[T]) -> Result<crate::GpuBuffer> {
         let bytes = bytemuck::cast_slice(data);
+        // Metal asserts (SIGABRT under the validation layer) on a zero-length
+        // buffer — a safe API must return an error, not abort (review r1 P1).
+        // Covers zero-sized `T` and empty slices uniformly, before any ObjC call.
+        if bytes.is_empty() {
+            return Err(GraphicsError::BufferCreationFailed {
+                message: "cannot create a GPU buffer from a zero-byte payload".into(),
+            });
+        }
         // options: 0 == MTLStorageModeShared on Apple Silicon (probed: any
         // length is accepted and `contents` is directly writable; do NOT
         // pad — `newBufferWithLength: 1` really is a 1-byte buffer).
@@ -1609,6 +1642,120 @@ struct Fin { @location(0) col: vec3<f32> }
         release_objc(raw);
     }
 
+    /// Review r1 P1: Metal asserts (SIGABRT under the validation layer) on a
+    /// zero-length buffer. A safe API returns an error instead.
+    #[test]
+    #[serial]
+    fn create_buffer_rejects_zero_byte_payload() {
+        let Some(rig) = Rig::new() else { return };
+        let backend = rig.backend();
+        let err = backend
+            .create_buffer::<u8>(&[])
+            .expect_err("an empty payload must be rejected, not reach Metal");
+        assert!(
+            matches!(err, GraphicsError::BufferCreationFailed { .. }),
+            "zero-byte payload → BufferCreationFailed, got {err:?}"
+        );
+        // Zero-sized `T` with a non-empty slice is still zero bytes.
+        let err = backend
+            .create_buffer(&[(); 7])
+            .expect_err("ZST payload is zero bytes and must be rejected");
+        assert!(matches!(err, GraphicsError::BufferCreationFailed { .. }));
+    }
+
+    /// Review r1 P1: naga renames WGSL entry points whose name is reserved in
+    /// MSL (`vertex` → `vertex_`, `main` → `main_`). A valid pair must compile;
+    /// diagnostics must keep the WGSL name.
+    #[test]
+    #[serial]
+    fn compile_render_pipeline_accepts_msl_reserved_entry_names() {
+        let Some(rig) = Rig::new() else { return };
+        let backend = rig.backend();
+        for (vs_name, fs_name) in [("vertex", "fragment"), ("main", "main")] {
+            let vs = TRIANGLE_VS.replace("vs_main", vs_name);
+            let fs = TRIANGLE_FS.replace("fs_main", fs_name);
+            let r = backend.compile_render_pipeline(vs_name, &vs, fs_name, &fs, &triangle_config());
+            assert!(
+                r.is_ok(),
+                "valid WGSL pair with MSL-reserved names ({vs_name}/{fs_name}) must compile: {:?}",
+                r.err()
+            );
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn compile_render_pipeline_rejects_missing_entry_naming_the_wgsl_entry() {
+        // With NON-empty bindings a missing entry is caught earlier — by the
+        // exact-set check (shader locations {} ≠ bindings {0, 1}), per the D2
+        // order, before any compilation. To reach the entry-name path the
+        // bindings must match what the (absent) entry would declare — i.e.
+        // be empty. Then naga has no entry to translate, and the error names
+        // the WGSL entry the caller asked for.
+        let Some(rig) = Rig::new() else { return };
+        let backend = rig.backend();
+        let config = crate::PipelineConfig {
+            vertex_bindings: vec![],
+            ..Default::default()
+        };
+        let err = backend
+            .compile_render_pipeline("nope", TRIANGLE_VS, "fs_main", TRIANGLE_FS, &config)
+            .expect_err("a missing entry must be rejected");
+        assert!(
+            matches!(err, GraphicsError::CompileFailed { .. }),
+            "an empty-bindings missing entry reaches compilation and fails there: {err:?}"
+        );
+        assert!(
+            err.to_string().contains("'nope'"),
+            "names the WGSL entry: {err}"
+        );
+    }
+
+    #[test]
+    fn compile_stage_to_msl_translates_the_requested_entry_among_several() {
+        let src = r#"
+            struct Vout { @builtin(position) pos: vec4<f32>, @location(0) col: vec3<f32> }
+            @vertex fn first(@location(0) p: vec2<f32>) -> Vout {
+                var o: Vout; o.pos = vec4<f32>(p, 0.0, 1.0); o.col = vec3<f32>(1.0); return o;
+            }
+            @vertex fn second(@location(0) p: vec2<f32>) -> Vout {
+                var o: Vout; o.pos = vec4<f32>(p, 0.0, 1.0); o.col = vec3<f32>(0.5); return o;
+            }
+        "#;
+        for (name, declared) in [("first", "first"), ("second", "second")] {
+            let (msl, translated) =
+                compile_stage_to_msl(name, src, naga::ShaderStage::Vertex).expect("MSL");
+            assert_eq!(translated, declared);
+            assert!(
+                msl.contains(&format!(" {declared}(")),
+                "only the requested entry is emitted: {msl}"
+            );
+            let other = if name == "first" { "second" } else { "first" };
+            assert!(
+                !msl.contains(&format!(" {other}(")),
+                "the other entry is NOT emitted: {msl}"
+            );
+        }
+    }
+
+    /// Reserved-name collision: both `vertex` and `vertex_` declared. Each
+    /// request emits one entry; naga disambiguates (`vertex_` → `vertex_1`).
+    #[test]
+    fn compile_stage_to_msl_disambiguates_reserved_name_collisions() {
+        let src = r#"
+            struct Vout { @builtin(position) pos: vec4<f32>, @location(0) col: vec3<f32> }
+            @vertex fn vertex(@location(0) p: vec2<f32>) -> Vout {
+                var o: Vout; o.pos = vec4<f32>(p, 0.0, 1.0); o.col = vec3<f32>(1.0); return o;
+            }
+            @vertex fn vertex_(@location(0) p: vec2<f32>) -> Vout {
+                var o: Vout; o.pos = vec4<f32>(p, 0.0, 1.0); o.col = vec3<f32>(0.5); return o;
+            }
+        "#;
+        let (_, t1) = compile_stage_to_msl("vertex", src, naga::ShaderStage::Vertex).unwrap();
+        let (_, t2) = compile_stage_to_msl("vertex_", src, naga::ShaderStage::Vertex).unwrap();
+        assert_eq!((t1.as_str(), t2.as_str()), ("vertex_", "vertex_1"));
+    }
+
     /// The compile path's own +1 on each `MTLFunction` is released before it
     /// returns, while the pipeline state keeps its own reference — so the
     /// state stays valid and nothing leaks.
@@ -1619,6 +1766,11 @@ struct Fin { @location(0) col: vec3<f32> }
     /// alias, the state's own +1, then the compile path's releases — every
     /// assertion is a DELTA (M0 review r2's rule), and the objects stay alive
     /// because the alias and the state hold references.
+    /// A module may declare several entry points of the same stage. With
+    /// `PipelineOptions.entry_point` set, naga emits exactly the requested
+    /// one — so the translated name is `entry_point_names[0]`, NOT indexed by
+    /// the module's entry-point position (review r1 P1 follow-up: the first
+    /// fix indexed by position and missed every non-first entry).
     #[test]
     #[serial]
     fn compile_path_consumes_both_function_plus_ones() {
@@ -1645,6 +1797,7 @@ struct Fin { @location(0) col: vec3<f32> }
                 .expect("fragment function");
             let _: () = msg_send![obj(vs), retain]; // alias
             let _: () = msg_send![obj(fs), retain]; // alias
+            let before = (count(vs), count(fs));
             let state = state_from_plus_one_functions(
                 device,
                 vs,
@@ -1653,22 +1806,22 @@ struct Fin { @location(0) col: vec3<f32> }
                 &triangle_config(),
             )
             .expect("pipeline state");
-            // Both functions are still alive (held by our alias, i.e. the
-            // compile path released no MORE than its own) …
-            assert!(
-                count(vs) >= 1 && count(fs) >= 1,
-                "functions survive via the alias"
+            // Release the state FIRST: under MTLDebugDevice it owns a
+            // reference on each function (review r1 P2 — with the state
+            // alive, a success-path leak is masked in that mode). With the
+            // state gone, exactly one reference per function must remain —
+            // ours — in BOTH modes.
+            release_objc(state);
+            let after = (count(vs), count(fs));
+            assert_eq!(
+                (before.0 - after.0, before.1 - after.1),
+                (1, 1),
+                "success path consumes exactly the compile path's +1 per function \
+                 (state released before measuring): before {before:?} after {after:?}"
             );
-            // … and the state is self-contained: it outlives the functions
-            // once the aliases are gone too.
+            assert_eq!(after, (1, 1), "only the test aliases remain: {after:?}");
             release_objc(vs);
             release_objc(fs);
-            let n: u64 = msg_send![obj(state), retainCount];
-            assert!(
-                n >= 1,
-                "state is alive after its functions are gone (retainCount {n})"
-            );
-            release_objc(state);
 
             // --- PipelineFailed path: a fragment whose colour output has too
             //     few components for BGRA8Unorm — Metal rejects the pair at
@@ -1714,6 +1867,11 @@ struct Fin { @location(0) col: vec3<f32> }
         }
     }
 
+    /// The one thing `compile_render_pipeline` relies on, stated as a test:
+    /// after the compile path releases its own +1 on each `MTLFunction`, the
+    /// `MTLRenderPipelineState` is still alive, and each function dropped by
+    /// exactly one (the alias keeps it at ≥1). Runtime-independent by design —
+    /// see the MTLDebugDevice note inside.
     #[test]
     #[serial]
     fn compile_path_releasing_its_function_plus_ones_leaves_the_state_alive() {
@@ -1788,20 +1946,53 @@ struct Fin { @location(0) col: vec3<f32> }
     /// function named exactly `vs_main`.
     #[test]
     fn compile_stage_to_msl_vertex_emits_attribute_per_location() {
-        let msl = compile_stage_to_msl("vs_main", TRIANGLE_VS, naga::ShaderStage::Vertex)
-            .expect("vertex MSL");
+        let (msl, msl_entry) =
+            compile_stage_to_msl("vs_main", TRIANGLE_VS, naga::ShaderStage::Vertex)
+                .expect("vertex MSL");
         assert!(msl.contains("[[attribute(0)]]"), "location 0: {msl}");
         assert!(msl.contains("[[attribute(1)]]"), "location 1: {msl}");
         assert!(msl.contains("vertex "), "a vertex entry point: {msl}");
-        assert!(msl.contains("vs_main("), "entry name preserved: {msl}");
+        // `vs_main` is not an MSL reserved word, so naga keeps it — but the
+        // name that matters is the TRANSLATED one the function returns
+        // (review r1 P1: "preserved" was only true for these fixtures).
+        assert_eq!(msl_entry, "vs_main");
+        assert!(
+            msl.contains("vs_main("),
+            "the translated name is declared: {msl}"
+        );
+    }
+
+    /// Review r1 P1: naga renames entry points whose WGSL name is reserved
+    /// in MSL by appending `_`. The translated name is what reaches
+    /// `newFunctionWithName:`; this pins the mapping device-free.
+    #[test]
+    fn compile_stage_to_msl_translates_msl_reserved_entry_names() {
+        for (wgsl, msl_name) in [("vertex", "vertex_"), ("main", "main_")] {
+            let src = TRIANGLE_VS.replace("vs_main", wgsl);
+            let (msl, translated) =
+                compile_stage_to_msl(wgsl, &src, naga::ShaderStage::Vertex).expect("MSL");
+            assert_eq!(translated, msl_name, "WGSL '{wgsl}' → MSL '{msl_name}'");
+            // Declared as `vertex <Output> <name>(…)`: the name is the last
+            // token before the parenthesis, so match on ` <name>(`.
+            assert!(
+                msl.contains(&format!(" {msl_name}(")),
+                "declared under the translated name: {msl}"
+            );
+            assert!(
+                !msl.contains(&format!(" {wgsl}(")),
+                "the reserved WGSL name is NOT the declared one: {msl}"
+            );
+        }
     }
 
     /// The fragment stage lowers to a `fragment` function whose
     /// `@location(0)` output is `[[color(0)]]` — the BGRA8 attachment's slot.
     #[test]
     fn compile_stage_to_msl_fragment_emits_color0() {
-        let msl = compile_stage_to_msl("fs_main", TRIANGLE_FS, naga::ShaderStage::Fragment)
-            .expect("fragment MSL");
+        let (msl, msl_entry) =
+            compile_stage_to_msl("fs_main", TRIANGLE_FS, naga::ShaderStage::Fragment)
+                .expect("fragment MSL");
+        assert_eq!(msl_entry, "fs_main");
         assert!(msl.contains("fragment "), "a fragment entry point: {msl}");
         assert!(msl.contains("[[color(0)]]"), "colour slot 0: {msl}");
     }
