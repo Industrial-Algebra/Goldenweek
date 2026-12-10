@@ -1758,6 +1758,11 @@ struct Fin { @location(0) col: vec3<f32> }
         );
     }
 
+    /// A module may declare several entry points of the same stage. With
+    /// `PipelineOptions.entry_point` set, naga emits exactly the requested
+    /// one — so the translated name is `entry_point_names[0]`, NOT indexed by
+    /// the module's entry-point position (review r1 P1 follow-up: the first
+    /// fix indexed by position and missed every non-first entry).
     #[test]
     fn compile_stage_to_msl_translates_the_requested_entry_among_several() {
         let src = r#"
@@ -1803,21 +1808,23 @@ struct Fin { @location(0) col: vec3<f32> }
         assert_eq!((t1.as_str(), t2.as_str()), ("vertex_", "vertex_1"));
     }
 
-    /// The compile path's own +1 on each `MTLFunction` is released before it
-    /// returns, while the pipeline state keeps its own reference — so the
-    /// state stays valid and nothing leaks.
+    /// The leak test the owning helper was factored out for (M1′ in-session
+    /// verify, by a temporary edit: leaking `vs`/`fs` inside
+    /// `compile_render_pipeline` left every test green). Hand the compile
+    /// path's owning step two functions we hold ALIASES on; it must
+    /// consume exactly its own +1 on each — on BOTH paths:
     ///
-    /// The functions are function-local to `compile_render_pipeline`, so this
-    /// drives the SAME helpers it uses (`compile_function`,
-    /// `build_pipeline_state`) step by step: +1 from the compiler, +1 test
-    /// alias, the state's own +1, then the compile path's releases — every
-    /// assertion is a DELTA (M0 review r2's rule), and the objects stay alive
-    /// because the alias and the state hold references.
-    /// A module may declare several entry points of the same stage. With
-    /// `PipelineOptions.entry_point` set, naga emits exactly the requested
-    /// one — so the translated name is `entry_point_names[0]`, NOT indexed by
-    /// the module's entry-point position (review r1 P1 follow-up: the first
-    /// fix indexed by position and missed every non-first entry).
+    /// - success: release the returned state FIRST (under `MTLDebugDevice`
+    ///   it owns a reference on each function, which would otherwise mask a
+    ///   success-path leak in that mode), then exactly one reference per
+    ///   function must remain — ours: `before − after == (1, 1)` and
+    ///   `after == (1, 1)`, in both layer modes;
+    /// - failure (a fragment whose colour output has too few components for
+    ///   BGRA8Unorm — Metal rejects the pair at pipeline creation): nothing
+    ///   else retains, so the exact delta `(1, 1)` is directly observable.
+    ///
+    /// Never assert a count across a LIVE build — it is runtime-dependent
+    /// (production device: unchanged; debug device: +1). Handoff invariant 7.
     #[test]
     #[serial]
     fn compile_path_consumes_both_function_plus_ones() {
