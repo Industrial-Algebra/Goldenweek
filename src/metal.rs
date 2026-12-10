@@ -791,17 +791,30 @@ impl crate::GraphicsBackend for MetalBackend<'_> {
 
     fn create_buffer<T: bytemuck::Pod>(&self, data: &[T]) -> Result<crate::GpuBuffer> {
         let bytes = bytemuck::cast_slice(data);
-        // Metal asserts (SIGABRT under the validation layer) on a zero-length
-        // buffer — a safe API must return an error, not abort (review r1 P1).
-        // Covers zero-sized `T` and empty slices uniformly, before any ObjC call.
+        // Metal's validation layer ASSERTS (process SIGABRT) on both
+        // out-of-range lengths — a safe API must return an error, not abort
+        // (review r1 P1: zero; review r2 P1: above maxBufferLength). Both are
+        // rejected before any ObjC allocation call.
         if bytes.is_empty() {
             return Err(GraphicsError::BufferCreationFailed {
                 message: "cannot create a GPU buffer from a zero-byte payload".into(),
             });
         }
+        // The borrowed device's limit (probed: 86586540032 on the M5 Max). The
+        // null-return check below cannot catch a validation-layer assertion.
+        let max_len: u64 = unsafe { msg_send![obj(self.raw_device), maxBufferLength] };
+        if bytes.len() as u64 > max_len {
+            return Err(GraphicsError::BufferCreationFailed {
+                message: format!(
+                    "payload is {} bytes; this device's maxBufferLength is {max_len}",
+                    bytes.len()
+                ),
+            });
+        }
         // options: 0 == MTLStorageModeShared on Apple Silicon (probed: any
-        // length is accepted and `contents` is directly writable; do NOT
-        // pad — `newBufferWithLength: 1` really is a 1-byte buffer).
+        // NON-ZERO length up to maxBufferLength is accepted and `contents` is
+        // directly writable; do NOT pad — `newBufferWithLength: 1` really is
+        // a 1-byte buffer).
         let buf: *mut Object = unsafe {
             msg_send![obj(self.raw_device), newBufferWithLength: bytes.len() as u64 options: 0u64]
         };
@@ -1661,6 +1674,40 @@ struct Fin { @location(0) col: vec3<f32> }
             .create_buffer(&[(); 7])
             .expect_err("ZST payload is zero bytes and must be rejected");
         assert!(matches!(err, GraphicsError::BufferCreationFailed { .. }));
+    }
+
+    /// Review r2 P1: a payload above the device's `maxBufferLength` made
+    /// Metal's validation layer assert (process SIGABRT) — the same class
+    /// as the zero-byte case, from the other end. The guard must return
+    /// `BufferCreationFailed` before the allocation call. The oversized
+    /// payload is a demand-zero anonymous mapping, so nothing is physically
+    /// allocated; the test never dereferences it.
+    #[test]
+    #[serial]
+    fn create_buffer_rejects_payload_above_max_buffer_length() {
+        let Some(rig) = Rig::new() else { return };
+        let backend = rig.backend();
+        let max: u64 = unsafe { msg_send![obj(backend.raw_device), maxBufferLength] };
+        unsafe extern "C" {
+            fn mmap(a: *mut c_void, n: usize, p: i32, f: i32, d: i32, o: i64) -> *mut c_void;
+            fn munmap(a: *mut c_void, n: usize) -> i32;
+        }
+        let len = max as usize + 1;
+        // PROT_READ | MAP_PRIVATE | MAP_ANON, demand-zero.
+        let ptr = unsafe { mmap(std::ptr::null_mut(), len, 1, 0x1002, -1, 0) };
+        assert_ne!(ptr as isize, -1, "mmap of maxBufferLength + 1");
+        let data = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) };
+        let result = backend.create_buffer(data);
+        unsafe { munmap(ptr, len) };
+        let err = result.expect_err("an oversized payload must be rejected, not reach Metal");
+        assert!(
+            matches!(err, GraphicsError::BufferCreationFailed { .. }),
+            "oversized payload → BufferCreationFailed, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("maxBufferLength"),
+            "names the limit: {err}"
+        );
     }
 
     /// Review r1 P1: naga renames WGSL entry points whose name is reserved in

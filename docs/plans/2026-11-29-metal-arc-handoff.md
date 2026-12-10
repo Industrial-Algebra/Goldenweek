@@ -129,8 +129,12 @@ differently, but each must be satisfied and *tested*:
    "assert deltas, not absolutes"; this is the next level: **when the count
    is runtime-dependent, assert the PROPERTY the product relies on**
    (the compile path releases exactly its own +1; the functions survive via
-   an alias; the state outlives the functions) — and observe exact deltas
-   only where nothing else retains (the failure path).
+   an alias; the state outlives the functions) — never a count across a
+   LIVE build. Exact deltas ARE observable on the success path too, with
+   the right order (M1′ review r1 P2 → r2 P3): **release the returned state
+   first** — that removes the debug device's ownership of the inputs — then
+   exactly one reference per function must remain (yours), in both modes.
+   Measure after the state is gone, never while it is alive.
 
 8. **A leak with no external observable is an untested leak.** Each
    `compile_render_pipeline` call mints a fresh library + functions, so

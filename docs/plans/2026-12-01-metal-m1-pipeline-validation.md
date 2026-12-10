@@ -531,7 +531,10 @@ Order, exactly:
 fn create_buffer<T: bytemuck::Pod>(&self, data: &[T]) -> Result<crate::GpuBuffer> {
     let bytes = bytemuck::cast_slice(data);
     // options: 0 == MTLStorageModeShared on Apple Silicon (probed: any
-    // length is accepted and `contents` is directly writable; do NOT pad).
+    // NON-ZERO length up to maxBufferLength is accepted and `contents` is
+    // directly writable; do NOT pad. Zero AND oversized lengths both make the
+    // validation layer assert → SIGABRT; both are rejected up front (review
+    // r1/r2 P1). The RECORD banner above lists the other corrections.)
     let buf: *mut Object = unsafe { msg_send![self.raw_device, newBufferWithLength: bytes.len() as u64, options: 0] };
     if buf.is_null() {
         return Err(GraphicsError::BufferCreationFailed { message: "newBufferWithLength returned null".into() });
