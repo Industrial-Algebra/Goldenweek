@@ -29,7 +29,6 @@ use crate::{VertexBindingLayout, VertexInputRate};
 /// input the vertex bindings do not describe — plus our stricter converse,
 /// a binding with no shader input, which is dead data: the exact-set match
 /// below enforces both halves; the validation layer only checks the first).
-#[cfg_attr(feature = "metal", allow(dead_code))] // Phase A interim; Phase B removes
 pub(crate) fn vertex_stage_input_locations(
     entry: &str,
     source: &str,
@@ -73,7 +72,6 @@ pub(crate) fn vertex_stage_input_locations(
 /// Collects @location bindings from a (possibly nested) struct type's
 /// members. `seen` guards against cyclic type references (naga validates
 /// against these, but reflection stays defensive).
-#[cfg_attr(feature = "metal", allow(dead_code))] // Phase A interim; Phase B removes
 pub(crate) fn collect_struct_locations(
     module: &naga::Module,
     ty: naga::Handle<naga::Type>,
@@ -110,7 +108,6 @@ pub(crate) fn collect_struct_locations(
 ///
 /// An empty list keeps the historical no-vertex-input meaning (the
 /// stride-0 pipelines from before M3).
-#[cfg_attr(feature = "metal", allow(dead_code))] // Phase A interim; Phase B removes
 pub(crate) fn validate_vertex_bindings(bindings: &[VertexBindingLayout]) -> Result<()> {
     let mut vertex_rate = 0usize;
     let mut instance_rate = 0usize;

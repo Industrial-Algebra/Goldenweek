@@ -8,7 +8,8 @@
 #![allow(unexpected_cfgs)]
 
 //! Metal render backend (macOS, `metal` feature) — M0: the frame loop and
-//! the ADR 0002 readback primitive.
+//! the ADR 0002 readback primitive; M1′: `compile_render_pipeline` over the
+//! shared validation module, and `create_buffer`.
 //!
 //! Built over the Zunesha `MetalDevice` substrate (Zunesha ADR 0004): the
 //! device and its `MTLCommandQueue` are **borrowed**, never owned — the
@@ -21,8 +22,9 @@
 //!
 //! - Every objc-minting path runs inside `objc::rc::autoreleasepool`.
 //! - Release only `new`/`copy`/`retain` products, exactly once. Autoreleased
-//!   (+0) returns (`commandBuffer`, encoders, `nextDrawable`) are never
-//!   released — EXCEPT `nextDrawable`'s result and the frame's command
+//!   (+0) returns (`commandBuffer`, encoders, `nextDrawable`, the class
+//!   factory descriptors — e.g. `+[MTLVertexDescriptor vertexDescriptor]`)
+//!   are never released — EXCEPT `nextDrawable`'s result and the frame's command
 //!   buffer, which must outlive their pool: each gets one `retain` (+1)
 //!   and the frame releases it exactly once at present or drop.
 //! - `contents()` is a borrowed pointer, never an objc object.
@@ -48,14 +50,19 @@
 //! an earlier test that inferred it from pool exhaustion was blind to a
 //! leak, review r1 P2).
 //!
-//! ## What M0 does NOT do
+//! ## What M1′ does NOT do
 //!
-//! No pipelines, no draws, no textures, no import — those trait methods
-//! return [`GraphicsError::NoBackend`] until M1′–M4′.
+//! No draws (`draw` and the `draw*` family — M2′: the render encoder, depth,
+//! blend), no textures (M3′), no instancing or import (M4′): those trait
+//! methods return [`GraphicsError::NoBackend`]. M1′ landed
+//! `compile_render_pipeline` and `create_buffer`, and both validate through
+//! the shared `crate::reflect` module — the same functions Vulkan calls,
+//! so the location/arity/stride rules cannot drift between the backends.
 
 use crate::frame::FrameInner;
+use crate::reflect::{validate_vertex_bindings, vertex_stage_input_locations};
 use crate::{Frame, GraphicsError, Result, SurfaceHandle};
-use std::ffi::c_void;
+use std::ffi::{CString, c_void};
 
 use objc::runtime::Object;
 use objc::{class, msg_send, sel, sel_impl};
@@ -173,6 +180,290 @@ const CLEAR_COLOR: ClearColor = ClearColor {
 /// Round `n` up to a multiple of `align` (`align > 0`).
 const fn round_up(n: u64, align: u64) -> u64 {
     n.div_ceil(align) * align
+}
+
+// ── WGSL → MSL and the descriptor builders (M1′) ──────────────────
+
+/// `VertexFormat` → `MTLVertexFormat` (NS_ENUM values from the headers).
+///
+/// The only three formats [`crate::VertexFormat`] has; exhaustive by
+/// construction, so a new variant cannot silently reuse a wrong constant.
+fn to_mtl_vertex_format(f: crate::VertexFormat) -> usize {
+    match f {
+        crate::VertexFormat::Float32x2 => 29, // MTLVertexFormatFloat2
+        crate::VertexFormat::Float32x3 => 30, // MTLVertexFormatFloat3
+        crate::VertexFormat::Float32x4 => 31, // MTLVertexFormatFloat4
+    }
+}
+
+/// `Topology` → `MTLPrimitiveType` — the **draw-time** enum
+/// (`drawPrimitives:type:`), consumed by M2′; the pipeline descriptor takes
+/// [`to_mtl_topology_class`] instead, which is a different (coarser) enum.
+#[allow(dead_code)] // draw-time: M2′'s `drawPrimitives:type:` argument
+fn to_mtl_topology(t: crate::Topology) -> usize {
+    match t {
+        crate::Topology::PointList => 0,     // MTLPrimitiveTypePoint
+        crate::Topology::LineList => 1,      // MTLPrimitiveTypeLine
+        crate::Topology::LineStrip => 2,     // MTLPrimitiveTypeLineStrip
+        crate::Topology::TriangleList => 3,  // MTLPrimitiveTypeTriangle
+        crate::Topology::TriangleStrip => 4, // MTLPrimitiveTypeTriangleStrip
+    }
+}
+
+/// `Topology` → `MTLPrimitiveTopologyClass` — the **pipeline descriptor's**
+/// `inputPrimitiveTopology` (`MTLRenderPipeline.h`): a class, not a type
+/// (`Unspecified = 0, Point = 1, Line = 2, Triangle = 3`), with no strip
+/// variants — a strip is still the class of its primitive.
+fn to_mtl_topology_class(t: crate::Topology) -> usize {
+    match t {
+        crate::Topology::PointList => 1, // MTLPrimitiveTopologyClassPoint
+        crate::Topology::LineList | crate::Topology::LineStrip => 2, // MTLPrimitiveTopologyClassLine
+        crate::Topology::TriangleList | crate::Topology::TriangleStrip => 3, // …Triangle
+    }
+}
+
+/// `CullMode` → `MTLCullMode`. Render-**encoder** state (`setCullMode:` on
+/// the encoder, `MTLRenderCommandEncoder.h`) — it is not a pipeline
+/// descriptor property, so it is applied at draw time (M2′).
+#[allow(dead_code)] // render-encoder state: applied by M2′'s draw
+fn to_mtl_cull_mode(c: crate::CullMode) -> usize {
+    match c {
+        crate::CullMode::None => 0,  // MTLCullModeNone
+        crate::CullMode::Front => 1, // MTLCullModeFront
+        crate::CullMode::Back => 2,  // MTLCullModeBack
+    }
+}
+
+/// WGSL → MSL via naga, for one stage. The entry point is passed through
+/// `PipelineOptions` — that is what makes naga emit `[[vertex]]` /
+/// `[[fragment]]` and the `[[attribute(N)]]` mapping (probed: identity).
+fn compile_stage_to_msl(entry: &str, source: &str, stage: naga::ShaderStage) -> Result<String> {
+    let mut frontend = naga::front::wgsl::Frontend::new();
+    let module = frontend
+        .parse(source)
+        .map_err(|e| GraphicsError::CompileFailed {
+            stage: stage_name(stage),
+            entry: entry.into(),
+            message: e.emit_to_string(source),
+        })?;
+    let info = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::all(),
+    )
+    .validate(&module)
+    .map_err(|e| GraphicsError::CompileFailed {
+        stage: stage_name(stage),
+        entry: entry.into(),
+        message: e.emit_to_string(source),
+    })?;
+    let options = naga::back::msl::Options {
+        lang_version: (3, 1),
+        ..Default::default()
+    };
+    let pipeline_options = naga::back::msl::PipelineOptions {
+        entry_point: Some((stage, entry.to_string())),
+        ..Default::default()
+    };
+    let (msl, _) = naga::back::msl::write_string(&module, &info, &options, &pipeline_options)
+        .map_err(|e| GraphicsError::CompileFailed {
+            stage: stage_name(stage),
+            entry: entry.into(),
+            message: format!("MSL lowering: {e:?}"),
+        })?;
+    Ok(msl)
+}
+
+/// Human stage name for error reporting.
+fn stage_name(stage: naga::ShaderStage) -> &'static str {
+    match stage {
+        naga::ShaderStage::Vertex => "vertex",
+        naga::ShaderStage::Fragment => "fragment",
+        _ => "compute",
+    }
+}
+
+/// Compile one WGSL stage into an `MTLFunction` (+1), via an `MTLLibrary`.
+///
+/// The transient `MTLLibrary` (+1) is released as soon as the function
+/// exists — the function (also +1) is what the pipeline needs. Both the
+/// source (`newLibraryWithSource:`) and the entry name
+/// (`newFunctionWithName:`) cross into ObjC as `CString`s: a Rust `&str` is
+/// not NUL-terminated and the NSString factory reads until a NUL (probed —
+/// the failure mode is a null function for a name the library contains).
+unsafe fn compile_function(
+    device: *mut c_void,
+    entry: &str,
+    source: &str,
+    stage: naga::ShaderStage,
+) -> Result<*mut c_void> {
+    let msl = compile_stage_to_msl(entry, source, stage)?;
+    let source_c = CString::new(msl).map_err(|_| GraphicsError::CompileFailed {
+        stage: stage_name(stage),
+        entry: entry.into(),
+        message: "the emitted MSL contains an interior NUL byte".into(),
+    })?;
+    let entry_c = CString::new(entry).map_err(|_| GraphicsError::CompileFailed {
+        stage: stage_name(stage),
+        entry: entry.into(),
+        message: "the entry point name contains an interior NUL byte".into(),
+    })?;
+    objc::rc::autoreleasepool(|| unsafe {
+        let ns_source: *mut Object =
+            msg_send![class!(NSString), stringWithUTF8String: source_c.as_ptr()];
+        if ns_source.is_null() {
+            return Err(GraphicsError::CompileFailed {
+                stage: stage_name(stage),
+                entry: entry.into(),
+                message: "NSString could not be created from the MSL".into(),
+            });
+        }
+        // A REAL NSError** out-param: a null error pointer on failure is an
+        // uncaught ObjC exception (M0's lesson). The error itself is an
+        // autoreleased out-param — the pool owns it, so it is read, not
+        // released (releasing it would double-free when the pool drains).
+        let mut err: *mut Object = std::ptr::null_mut();
+        let options: *mut Object = std::ptr::null_mut(); // MTLCompileOptions: defaults
+        let library: *mut Object = msg_send![
+            obj(device),
+            newLibraryWithSource: ns_source
+            options: options
+            error: &mut err
+        ];
+        if library.is_null() {
+            return Err(GraphicsError::CompileFailed {
+                stage: stage_name(stage),
+                entry: entry.into(),
+                message: nserror_read(err as *mut c_void),
+            });
+        }
+        // The entry name crosses as a CString too, then becomes an NSString
+        // for the lookup (a raw `char*` is not an object — passing one to
+        // `newFunctionWithName:` is a message to a bogus pointer).
+        let ns_entry: *mut Object =
+            msg_send![class!(NSString), stringWithUTF8String: entry_c.as_ptr()];
+        let function: *mut Object =
+            msg_send![obj(library as *mut c_void), newFunctionWithName: ns_entry];
+        // The function is +1 and outlives the library it came from.
+        release_objc(library as *mut c_void);
+        if function.is_null() {
+            return Err(GraphicsError::CompileFailed {
+                stage: stage_name(stage),
+                entry: entry.into(),
+                message: format!(
+                    "the compiled {} library does not contain an entry point named '{entry}'",
+                    stage_name(stage)
+                ),
+            });
+        }
+        Ok(function as *mut c_void)
+    })
+}
+
+/// Build an `MTLVertexDescriptor` for the bindings.
+///
+/// The return is `+[MTLVertexDescriptor vertexDescriptor]`'s product: a class
+/// factory, so **+0** (autoreleased, pool-owned). The pipeline descriptor
+/// `copy`s it; it is never released here.
+///
+/// Binding list index == Metal buffer index; the attribute's WGSL location
+/// == its slot in the descriptor's `attributes` array (there is no separate
+/// `attributeIndex` property on `MTLVertexAttributeDescriptor` — the array
+/// index IS the `[[attribute(N)]]` index, probed identity). Stride and
+/// offsets come from the bindings, NEVER from the shader's internal struct
+/// (naga pads that; it is not the buffer layout).
+unsafe fn build_vertex_descriptor(bindings: &[crate::VertexBindingLayout]) -> *mut c_void {
+    // `MTLVertexBufferLayoutDescriptor`/`MTLVertexAttributeDescriptor` have no
+    // class factories: the arrays vend (and own) the descriptors, indexed by
+    // buffer index / attribute location respectively — locating an element is
+    // also how it is created. Nothing here is released; the arrays own them.
+    let desc: *mut Object = unsafe { msg_send![class!(MTLVertexDescriptor), vertexDescriptor] };
+    let layouts: *mut Object = unsafe { msg_send![desc, layouts] };
+    let attrs: *mut Object = unsafe { msg_send![desc, attributes] };
+    for (i, binding) in bindings.iter().enumerate() {
+        unsafe {
+            let layout: *mut Object = msg_send![layouts, objectAtIndexedSubscript: i];
+            let () = msg_send![layout, setStride: binding.stride as u64];
+            // Per-instance bindings advance once per instance, not per
+            // vertex. (MTLVertexStepFunction: Constant=0, PerVertex=1,
+            // PerInstance=2.)
+            let step: u64 = match binding.rate {
+                crate::VertexInputRate::Vertex => 1, // MTLVertexStepFunctionPerVertex
+                crate::VertexInputRate::Instance => 2, // MTLVertexStepFunctionPerInstance
+            };
+            let () = msg_send![layout, setStepFunction: step];
+        }
+        for attr in &binding.attributes {
+            unsafe {
+                // The attribute's WGSL location IS its slot in the
+                // `attributes` array (`[[attribute(N)]]` ≡ `@location(N)`,
+                // probed identity). There is no `attributeIndex` property on
+                // `MTLVertexAttributeDescriptor` — the array index carries it.
+                let a: *mut Object =
+                    msg_send![attrs, objectAtIndexedSubscript: attr.location as usize];
+                let () = msg_send![a, setFormat: to_mtl_vertex_format(attr.format)];
+                let () = msg_send![a, setOffset: attr.offset as u64];
+                let () = msg_send![a, setBufferIndex: i];
+            }
+        }
+    }
+    desc as *mut c_void
+}
+
+/// Build an `MTLRenderPipelineState` (+1) from the two functions.
+///
+/// The descriptor is the flat-triangle slice (D4): vertex/fragment
+/// functions, the vertex descriptor, `colorAttachments[0]` at BGRA8, and the
+/// input topology class. **No depth, no blend, no cull** — depth/blend are
+/// rejected before this point (D4) and cull mode is render-encoder state,
+/// not a descriptor property (`MTLRenderCommandEncoder.h`).
+unsafe fn build_pipeline_state(
+    device: *mut c_void,
+    vertex_fn: *mut c_void,
+    fragment_fn: *mut c_void,
+    bindings: &[crate::VertexBindingLayout],
+    config: &crate::PipelineConfig,
+) -> Result<*mut c_void> {
+    // The descriptor objects are minted inside a pool (module discipline):
+    // the +0 vertex descriptor is released at drain, the +1 pipeline
+    // descriptor and the returned +1 state are ours either way.
+    objc::rc::autoreleasepool(|| unsafe {
+        // `MTLRenderPipelineDescriptor` has no class factory (unlike the
+        // pass/vertex/buffer descriptors): `+new` is the +1 constructor.
+        let desc: *mut Object = msg_send![class!(MTLRenderPipelineDescriptor), new];
+        let () = msg_send![desc, setVertexFunction: obj(vertex_fn)];
+        let () = msg_send![desc, setFragmentFunction: obj(fragment_fn)];
+        let vertex_desc = build_vertex_descriptor(bindings);
+        let () = msg_send![desc, setVertexDescriptor: obj(vertex_desc)];
+        let attachments: *mut Object = msg_send![desc, colorAttachments];
+        let attachment: *mut Object = msg_send![attachments, objectAtIndexedSubscript: 0u64];
+        let () = msg_send![attachment, setPixelFormat: PIXEL_FORMAT_BGRA8_UNORM];
+        let () = msg_send![desc, setInputPrimitiveTopology: to_mtl_topology_class(config.topology) as u64];
+
+        // A REAL NSError** out-param (null on failure = SIGABRT), read and
+        // left to the autorelease pool's owner semantics (never released).
+        let mut err: *mut Object = std::ptr::null_mut();
+        // The 2-argument form: `MTLDebugDevice` (what `MTL_DEBUG_LAYER=1`
+        // installs) does not implement the `options:` overload — probed, it
+        // raises `unrecognized selector`. `options: 0` is the default the
+        // 3-argument form would pass anyway.
+        let state: *mut Object = msg_send![
+            obj(device),
+            newRenderPipelineStateWithDescriptor: desc
+            error: &mut err
+        ];
+        // Whatever the outcome, the +1 pipeline descriptor is done. The
+        // vertex descriptor is NOT released: `+[MTLVertexDescriptor
+        // vertexDescriptor]` is a class factory, so it is +0 (autoreleased,
+        // pool-owned) — releasing it is an over-release that crashes when
+        // the pool drains (probed: SIGSEGV in objc_release at thread exit).
+        release_objc(desc as *mut c_void);
+        if state.is_null() {
+            return Err(GraphicsError::PipelineFailed {
+                message: nserror_read(err as *mut c_void),
+            });
+        }
+        Ok(state as *mut c_void)
+    })
 }
 
 // ── The backend ───────────────────────────────────────────────────
@@ -386,17 +677,98 @@ unsafe impl Sync for MetalBackend<'_> {}
 impl crate::GraphicsBackend for MetalBackend<'_> {
     fn compile_render_pipeline(
         &self,
-        _vertex_entry: &str,
-        _vertex_source: &str,
-        _fragment_entry: &str,
-        _fragment_source: &str,
-        _config: &crate::PipelineConfig,
+        vertex_entry: &str,
+        vertex_source: &str,
+        fragment_entry: &str,
+        fragment_source: &str,
+        config: &crate::PipelineConfig,
     ) -> Result<crate::RenderPipeline> {
-        Err(GraphicsError::NoBackend) // M1′
+        // D4: depth and blend are M2′. REJECT, never silently ignore — a
+        // dropped depth test is a correctness bug, not a missing feature
+        // (Vulkan's M0-era precedent: refuse, don't ignore).
+        if config.depth.is_some() || config.blend.is_some() {
+            return Err(GraphicsError::InvalidArgument {
+                message: "depth/blend state is M2′ on Metal — not yet supported".into(),
+            });
+        }
+        // D2, in Vulkan's order: the bindings' own rules first (arity,
+        // global location uniqueness, stride sanity)…
+        validate_vertex_bindings(&config.vertex_bindings)?;
+        // …then the EXACT-SET location match (both halves: no shader input
+        // without a binding, no binding without a shader input). The rule is
+        // OURS, not a spec citation — Metal has no equivalent named
+        // requirement, and an `MTLRenderPipelineState` failure is opaque.
+        // Checked before any GPU work, so a bad pipeline costs no compile.
+        let shader_locations = vertex_stage_input_locations(vertex_entry, vertex_source)?;
+        let binding_locations: std::collections::BTreeSet<u32> = config
+            .vertex_bindings
+            .iter()
+            .flat_map(|b| b.attributes.iter().map(|a| a.location))
+            .collect();
+        if shader_locations != binding_locations {
+            return Err(GraphicsError::InvalidArgument {
+                message: format!(
+                    "vertex shader input locations {shader_locations:?} do not match vertex binding locations {binding_locations:?}"
+                ),
+            });
+        }
+
+        let state = unsafe {
+            let vs = compile_function(
+                self.raw_device,
+                vertex_entry,
+                vertex_source,
+                naga::ShaderStage::Vertex,
+            )?;
+            let fs = match compile_function(
+                self.raw_device,
+                fragment_entry,
+                fragment_source,
+                naga::ShaderStage::Fragment,
+            ) {
+                Ok(f) => f,
+                Err(e) => {
+                    release_objc(vs);
+                    return Err(e);
+                }
+            };
+            let state =
+                build_pipeline_state(self.raw_device, vs, fs, &config.vertex_bindings, config);
+            // The state (when it exists) holds what it needs; the compile
+            // path's own +1s on the two functions are released whatever the
+            // outcome.
+            release_objc(vs);
+            release_objc(fs);
+            state?
+        };
+        Ok(crate::RenderPipeline {
+            raw: state,
+            drop_fn: release_objc,
+        })
     }
 
-    fn create_buffer<T: bytemuck::Pod>(&self, _data: &[T]) -> Result<crate::GpuBuffer> {
-        Err(GraphicsError::NoBackend) // M1′
+    fn create_buffer<T: bytemuck::Pod>(&self, data: &[T]) -> Result<crate::GpuBuffer> {
+        let bytes = bytemuck::cast_slice(data);
+        // options: 0 == MTLStorageModeShared on Apple Silicon (probed: any
+        // length is accepted and `contents` is directly writable; do NOT
+        // pad — `newBufferWithLength: 1` really is a 1-byte buffer).
+        let buf: *mut Object = unsafe {
+            msg_send![obj(self.raw_device), newBufferWithLength: bytes.len() as u64 options: 0u64]
+        };
+        if buf.is_null() {
+            return Err(GraphicsError::BufferCreationFailed {
+                message: "newBufferWithLength returned null".into(),
+            });
+        }
+        unsafe {
+            let dst: *mut u8 = msg_send![buf, contents];
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+        }
+        Ok(crate::GpuBuffer {
+            raw: buf as *mut c_void,
+            len: bytes.len(),
+            drop_fn: release_objc,
+        })
     }
 
     fn create_texture(
@@ -932,5 +1304,411 @@ mod tests {
     fn pixel_format_constant_is_bgra8() {
         // The M5 probe: 115 is an XR format whose BGRA8 readback is garbage.
         assert_eq!(PIXEL_FORMAT_BGRA8_UNORM, 80);
+    }
+
+    // ---- M1′: pipeline compile + vertex buffers (Phase B) ----
+
+    /// The M1′ probe's WGSL pair, reused by every pipeline test: one
+    /// vertex-rate binding, stride 20, `pos @0 offset 0 Float32x2` and
+    /// `col @1 offset 8 Float32x3` — the exact layout
+    /// [`triangle_bindings`] declares.
+    const TRIANGLE_VS: &str = r#"
+struct Vin { @location(0) pos: vec2<f32>, @location(1) col: vec3<f32> }
+struct Vout { @builtin(position) pos: vec4<f32>, @location(0) col: vec3<f32> }
+@vertex fn vs_main(v: Vin) -> Vout {
+    var o: Vout;
+    o.pos = vec4<f32>(v.pos, 0.0, 1.0);
+    o.col = v.col;
+    return o;
+}
+"#;
+    const TRIANGLE_FS: &str = r#"
+struct Fin { @location(0) col: vec3<f32> }
+@fragment fn fs_main(f: Fin) -> @location(0) vec4<f32> { return vec4<f32>(f.col, 1.0); }
+"#;
+
+    /// The bindings matching [`TRIANGLE_VS`]'s location set `{0, 1}`:
+    /// one vertex-rate stream, stride 20 (`vec2` + `vec3`), `pos` at offset
+    /// 0, `col` at offset 8.
+    fn triangle_bindings() -> Vec<crate::VertexBindingLayout> {
+        vec![crate::VertexBindingLayout {
+            stride: 20,
+            rate: crate::VertexInputRate::Vertex,
+            attributes: vec![
+                crate::VertexAttribute {
+                    location: 0,
+                    offset: 0,
+                    format: crate::VertexFormat::Float32x2,
+                },
+                crate::VertexAttribute {
+                    location: 1,
+                    offset: 8,
+                    format: crate::VertexFormat::Float32x3,
+                },
+            ],
+        }]
+    }
+
+    fn triangle_config() -> crate::PipelineConfig {
+        crate::PipelineConfig {
+            vertex_bindings: triangle_bindings(),
+            ..Default::default()
+        }
+    }
+
+    /// Compile a pipeline from the probe pair (panics on error).
+    fn compile_triangle<'b>(backend: &MetalBackend<'b>) -> crate::RenderPipeline {
+        backend
+            .compile_render_pipeline(
+                "vs_main",
+                TRIANGLE_VS,
+                "fs_main",
+                TRIANGLE_FS,
+                &triangle_config(),
+            )
+            .expect("matching bindings compile")
+    }
+
+    /// Depth state is M2′ — REJECTED, never silently dropped (D4: a dropped
+    /// depth test is a correctness bug, not a missing feature).
+    #[test]
+    #[serial]
+    fn compile_render_pipeline_rejects_depth_state() {
+        let Some(rig) = Rig::new() else { return };
+        let backend = rig.backend();
+        let config = crate::PipelineConfig {
+            depth: Some(crate::DepthState::default()),
+            ..triangle_config()
+        };
+        let err = backend
+            .compile_render_pipeline("vs_main", TRIANGLE_VS, "fs_main", TRIANGLE_FS, &config)
+            .expect_err("depth is M2′");
+        assert!(
+            matches!(err, GraphicsError::InvalidArgument { .. }),
+            "expected InvalidArgument, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("M2′"),
+            "names the milestone: {err}"
+        );
+    }
+
+    /// Blend state is M2′ — rejected like depth (D4).
+    #[test]
+    #[serial]
+    fn compile_render_pipeline_rejects_blend_state() {
+        let Some(rig) = Rig::new() else { return };
+        let backend = rig.backend();
+        let config = crate::PipelineConfig {
+            blend: Some(crate::BlendMode::alpha()),
+            ..triangle_config()
+        };
+        let err = backend
+            .compile_render_pipeline("vs_main", TRIANGLE_VS, "fs_main", TRIANGLE_FS, &config)
+            .expect_err("blend is M2′");
+        assert!(
+            matches!(err, GraphicsError::InvalidArgument { .. }),
+            "expected InvalidArgument, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("M2′"),
+            "names the milestone: {err}"
+        );
+    }
+
+    /// The happy path: a WGSL pair + matching bindings produces a real
+    /// `MTLRenderPipelineState` (`raw` is +1, owned by the handle).
+    #[test]
+    #[serial]
+    fn compile_render_pipeline_succeeds_for_matching_bindings() {
+        let Some(rig) = Rig::new() else { return };
+        let backend = rig.backend();
+        let pipeline = compile_triangle(&backend);
+        assert!(!pipeline.raw.is_null(), "MTLRenderPipelineState is +1");
+    }
+
+    /// The exact-set rule (D2): bindings `{0}` versus shader `{0, 1}` is a
+    /// mismatch — reported with BOTH sets, before any GPU work.
+    #[test]
+    #[serial]
+    fn compile_render_pipeline_rejects_location_mismatch() {
+        let Some(rig) = Rig::new() else { return };
+        let backend = rig.backend();
+        let mut binding = triangle_bindings().remove(0);
+        binding.attributes.truncate(1); // only @location(0)
+        let config = crate::PipelineConfig {
+            vertex_bindings: vec![binding],
+            ..Default::default()
+        };
+        let err = backend
+            .compile_render_pipeline("vs_main", TRIANGLE_VS, "fs_main", TRIANGLE_FS, &config)
+            .expect_err("bindings {0} vs shader {0, 1}");
+        assert!(
+            matches!(err, GraphicsError::InvalidArgument { .. }),
+            "expected InvalidArgument, got {err:?}"
+        );
+        let message = err.to_string();
+        assert!(message.contains("{0, 1}"), "shader set named: {message}");
+        assert!(message.contains("{0}"), "binding set named: {message}");
+    }
+
+    /// A missing entry point parses fine and yields an EMPTY location set;
+    /// the exact-set check (not the parser) is what rejects it.
+    #[test]
+    #[serial]
+    fn compile_render_pipeline_rejects_missing_entry() {
+        let Some(rig) = Rig::new() else { return };
+        let backend = rig.backend();
+        let err = backend
+            .compile_render_pipeline(
+                "nope",
+                TRIANGLE_VS,
+                "fs_main",
+                TRIANGLE_FS,
+                &triangle_config(),
+            )
+            .expect_err("entry 'nope' matches no entry point");
+        assert!(
+            matches!(err, GraphicsError::InvalidArgument { .. }),
+            "the exact-set check reports it, got {err:?}"
+        );
+    }
+
+    /// Malformed WGSL is a compile fault, not an argument fault.
+    #[test]
+    #[serial]
+    fn compile_render_pipeline_rejects_malformed_wgsl() {
+        let Some(rig) = Rig::new() else { return };
+        let backend = rig.backend();
+        let err = backend
+            .compile_render_pipeline(
+                "vs_main",
+                "this is not wgsl",
+                "fs_main",
+                TRIANGLE_FS,
+                &triangle_config(),
+            )
+            .expect_err("malformed WGSL");
+        assert!(
+            matches!(err, GraphicsError::CompileFailed { .. }),
+            "expected CompileFailed, got {err:?}"
+        );
+    }
+
+    /// The pipeline state's +1 is released exactly once by the handle's
+    /// drop: read `retainCount` through a retained ALIAS, drop the handle,
+    /// and assert the DELTA is −1 (M0 review r2's rule — never absolutes).
+    #[test]
+    #[serial]
+    fn compiled_pipeline_releases_its_plus_one() {
+        let Some(rig) = Rig::new() else { return };
+        let backend = rig.backend();
+        let pipeline = compile_triangle(&backend);
+        let state = pipeline.raw;
+        let (before, after) = unsafe {
+            // The test's own +1, so the state outlives the handle's drop.
+            let _: () = msg_send![obj(state), retain];
+            let before: u64 = msg_send![obj(state), retainCount];
+            drop(pipeline);
+            let after: u64 = msg_send![obj(state), retainCount];
+            (before, after)
+        };
+        assert!(
+            before >= 2,
+            "handle +1 and test +1 before the drop: {before}"
+        );
+        assert_eq!(
+            before - after,
+            1,
+            "drop must release exactly one reference (before {before}, after {after})"
+        );
+        release_objc(state);
+    }
+
+    /// `create_buffer` copies the payload into a `Shared` buffer whose
+    /// `contents` reads back byte-identically; `len` is the payload's
+    /// BYTE length (matching the Vulkan backend's `size_of_val`).
+    #[test]
+    #[serial]
+    fn create_buffer_round_trips_bytes() {
+        let Some(rig) = Rig::new() else { return };
+        let backend = rig.backend();
+        let data = [1.0f32, 2.0, 3.0, 4.0];
+        let buffer = backend.create_buffer(&data).expect("create_buffer");
+        assert_eq!(
+            buffer.len,
+            std::mem::size_of_val(&data),
+            "len is the payload's byte length"
+        );
+        let got = unsafe {
+            let contents: *mut c_void = msg_send![obj(buffer.raw), contents];
+            std::slice::from_raw_parts(contents as *const f32, data.len())
+        };
+        assert_eq!(got, &data, "contents() memcmp round-trip");
+    }
+
+    /// The probed no-padding fact (D6), pinned as a test: a ONE-byte buffer
+    /// is legal — `length` is exactly 1 and `len` reports 1, not a rounded
+    /// 4. A future "round up to 4" change goes RED here.
+    #[test]
+    #[serial]
+    fn create_buffer_accepts_odd_byte_lengths() {
+        let Some(rig) = Rig::new() else { return };
+        let backend = rig.backend();
+        let buffer = backend
+            .create_buffer(&[0xA5u8][..])
+            .expect("a 1-byte buffer is legal (probed: no padding)");
+        assert_eq!(buffer.len, 1, "payload length, unpadded");
+        let (length, first) = unsafe {
+            let length: u64 = msg_send![obj(buffer.raw), length];
+            let contents: *mut c_void = msg_send![obj(buffer.raw), contents];
+            (length, *contents.cast::<u8>())
+        };
+        assert_eq!(length, 1, "MTLBuffer.length is exactly the payload");
+        assert_eq!(first, 0xA5, "the byte actually landed");
+    }
+
+    /// The buffer's +1 is released exactly once on drop (delta −1).
+    #[test]
+    #[serial]
+    fn create_buffer_releases_its_plus_one() {
+        let Some(rig) = Rig::new() else { return };
+        let backend = rig.backend();
+        let buffer = backend.create_buffer(&[0u8; 4][..]).expect("create_buffer");
+        let raw = buffer.raw;
+        let (before, after) = unsafe {
+            let _: () = msg_send![obj(raw), retain];
+            let before: u64 = msg_send![obj(raw), retainCount];
+            drop(buffer);
+            let after: u64 = msg_send![obj(raw), retainCount];
+            (before, after)
+        };
+        assert!(before >= 2, "handle +1 and test +1: {before}");
+        assert_eq!(
+            before - after,
+            1,
+            "drop must release exactly one reference (before {before}, after {after})"
+        );
+        release_objc(raw);
+    }
+
+    /// The compile path's own +1 on each `MTLFunction` is released before it
+    /// returns, while the pipeline state keeps its own reference — so the
+    /// state stays valid and nothing leaks.
+    ///
+    /// The functions are function-local to `compile_render_pipeline`, so this
+    /// drives the SAME helpers it uses (`compile_function`,
+    /// `build_pipeline_state`) step by step: +1 from the compiler, +1 test
+    /// alias, the state's own +1, then the compile path's releases — every
+    /// assertion is a DELTA (M0 review r2's rule), and the objects stay alive
+    /// because the alias and the state hold references.
+    #[test]
+    #[serial]
+    fn pipeline_state_retains_functions_until_release() {
+        let Some(rig) = Rig::new() else { return };
+        let device = rig.device.raw_device();
+        unsafe {
+            let vs = compile_function(device, "vs_main", TRIANGLE_VS, naga::ShaderStage::Vertex)
+                .expect("vertex function");
+            let fs = compile_function(device, "fs_main", TRIANGLE_FS, naga::ShaderStage::Fragment)
+                .expect("fragment function");
+            // Test-side aliases (+1 each) so both outlive the releases below.
+            let _: () = msg_send![obj(vs), retain];
+            let _: () = msg_send![obj(fs), retain];
+            let count = |p: *mut c_void| -> u64 {
+                let n: u64 = msg_send![obj(p), retainCount];
+                n
+            };
+            let before = (count(vs), count(fs));
+
+            let state =
+                build_pipeline_state(device, vs, fs, &triangle_bindings(), &triangle_config())
+                    .expect("pipeline state");
+            // `setVertexFunction:`/`setFragmentFunction:` are `strong`: the
+            // state holds its own reference on each function.
+            let held = (count(vs), count(fs));
+            assert_eq!(
+                (held.0 - before.0, held.1 - before.1),
+                (1, 1),
+                "the pipeline state retains its functions: before {before:?} held {held:?}"
+            );
+
+            // Exactly what `compile_render_pipeline` does with its +1s.
+            release_objc(vs);
+            release_objc(fs);
+            let after = (count(vs), count(fs));
+            assert_eq!(
+                (held.0 - after.0, held.1 - after.1),
+                (1, 1),
+                "the compile path releases its own function +1s while the state is alive: \
+                 held {held:?} after {after:?}"
+            );
+
+            // Still alive (alias + state) — release the aliases and the state.
+            release_objc(vs);
+            release_objc(fs);
+            release_objc(state);
+        }
+    }
+
+    // ---- M1′ device-free unit tests (run on every CI runner) ----
+
+    /// naga's `[[attribute(N)]]` mapping is the WGSL `@location(N)`
+    /// identity (probed), and the entry point is emitted as a `vertex`
+    /// function named exactly `vs_main`.
+    #[test]
+    fn compile_stage_to_msl_vertex_emits_attribute_per_location() {
+        let msl = compile_stage_to_msl("vs_main", TRIANGLE_VS, naga::ShaderStage::Vertex)
+            .expect("vertex MSL");
+        assert!(msl.contains("[[attribute(0)]]"), "location 0: {msl}");
+        assert!(msl.contains("[[attribute(1)]]"), "location 1: {msl}");
+        assert!(msl.contains("vertex "), "a vertex entry point: {msl}");
+        assert!(msl.contains("vs_main("), "entry name preserved: {msl}");
+    }
+
+    /// The fragment stage lowers to a `fragment` function whose
+    /// `@location(0)` output is `[[color(0)]]` — the BGRA8 attachment's slot.
+    #[test]
+    fn compile_stage_to_msl_fragment_emits_color0() {
+        let msl = compile_stage_to_msl("fs_main", TRIANGLE_FS, naga::ShaderStage::Fragment)
+            .expect("fragment MSL");
+        assert!(msl.contains("fragment "), "a fragment entry point: {msl}");
+        assert!(msl.contains("[[color(0)]]"), "colour slot 0: {msl}");
+    }
+
+    /// The three enum tables carry the header's values for EVERY variant
+    /// (an exhaustive `match` with no wildcard — these asserts document the
+    /// values, and a new variant cannot silently fall through).
+    #[test]
+    fn to_mtl_tables_are_exhaustive() {
+        assert_eq!(to_mtl_vertex_format(crate::VertexFormat::Float32x2), 29);
+        assert_eq!(to_mtl_vertex_format(crate::VertexFormat::Float32x3), 30);
+        assert_eq!(to_mtl_vertex_format(crate::VertexFormat::Float32x4), 31);
+
+        assert_eq!(to_mtl_topology(crate::Topology::PointList), 0);
+        assert_eq!(to_mtl_topology(crate::Topology::LineList), 1);
+        assert_eq!(to_mtl_topology(crate::Topology::LineStrip), 2);
+        assert_eq!(to_mtl_topology(crate::Topology::TriangleList), 3);
+        assert_eq!(to_mtl_topology(crate::Topology::TriangleStrip), 4);
+
+        assert_eq!(to_mtl_cull_mode(crate::CullMode::None), 0);
+        assert_eq!(to_mtl_cull_mode(crate::CullMode::Front), 1);
+        assert_eq!(to_mtl_cull_mode(crate::CullMode::Back), 2);
+    }
+
+    /// A WGSL parse failure is a `CompileFailed` naming the stage, the
+    /// entry point, and naga's diagnostic.
+    #[test]
+    fn compile_stage_to_msl_rejects_bad_wgsl() {
+        let err = compile_stage_to_msl("vs_main", "this is not wgsl", naga::ShaderStage::Vertex)
+            .expect_err("malformed WGSL");
+        assert!(
+            matches!(err, GraphicsError::CompileFailed { stage, .. } if stage == "vertex"),
+            "expected a vertex CompileFailed, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("vs_main"),
+            "names the entry: {err}"
+        );
     }
 }
