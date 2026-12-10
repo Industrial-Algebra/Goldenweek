@@ -63,13 +63,14 @@ gpu.present(frame)?;
 cargo run --features vulkan --example triangle   # magenta triangle, read back and verified
 cargo run --features vulkan --example textured   # textured quad, quadrant-sampled
 cargo run --features vulkan --example instanced  # one draw call, many instances
+cargo run --features vulkan --example indexed    # 4 vertices + 6 indices, read back and verified
 ```
 
 ## Where to go next
 
 - [Render Pipelines & Vertex Bindings](./guide/pipelines.md) — the
   `VertexBindingLayout` model and its validation rules.
-- [Drawing](./guide/drawing.md) — the 2×2 draw matrix, textured and
-  instanced forms.
+- [Drawing](./guide/drawing.md) — the 2×2×2 draw matrix, textured,
+  instanced, and indexed forms.
 - [Zero-Copy Buffer Import](./guide/import.md) — adopt a
   Borsalino-written buffer with no upload.

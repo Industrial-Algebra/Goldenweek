@@ -38,3 +38,4 @@
 - [Triangle](./examples/triangle.md)
 - [Textured](./examples/textured.md)
 - [Instanced](./examples/instanced.md)
+- [Indexed](./examples/indexed.md)

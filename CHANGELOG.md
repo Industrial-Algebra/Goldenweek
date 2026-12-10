@@ -7,6 +7,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — Indexed drawing (the M3 follow-on, `M3′`)
+
+- **Four additive trait methods** complete the draw matrix
+  (2×2×2: plain/instanced × untextured/textured × non-indexed/indexed):
+  `draw_indexed`, `draw_indexed_textured`, `draw_indexed_instanced`,
+  `draw_indexed_instanced_textured`. Each mirrors its non-indexed twin and
+  replaces `vertex_count` with an `IndexRange` — the index count IS the draw
+  count (`vkCmdDrawIndexed(index_count, instance_count, 0, 0, 0)`).
+- **`IndexType::{U16, U32}`** with `byte_size()` (2 / 4) and
+  **`IndexRange { ty, offset, count }`** — `offset` in bytes (Vulkan binds it
+  directly as the index-buffer offset), `count` in indices. The index buffer
+  is **not** a vertex binding: `PipelineConfig::vertex_bindings` still
+  describes the vertex stream only and `src/reflect.rs` is untouched (an
+  index buffer is invisible to shader-input reflection).
+- **Vulkan**: `to_vk_index_type` (the `to_vk_input_rate` precedent) plus
+  `vkCmdBindIndexBuffer` + `vkCmdDrawIndexed` in each draw's unsafe block.
+  Retention covers `indices` at the same site as the vertex/instance buffers
+  (an index buffer dropped mid-recording retires to the graveyard), the
+  render-lock + `RenderPhase::Open(index)` guard is unchanged, and the
+  existing owner validation now covers the index buffer too.
+- **API guards, before any Vulkan command** (`InvalidDraw`): a `offset` that
+  is not a multiple of the index type's size, a range past the end of a
+  known-size index buffer, and `count == 0`. The overrun check applies where
+  the byte size is known — `GpuBuffer::len` is the upload size, while an
+  imported buffer reports 0 because zunesha exposes no size accessor.
+- **Examples**: `examples/indexed.rs` — 4 shared vertices + 6 `u16` indices,
+  a full-viewport quad, readback-verified (every pixel magenta). Docs: the
+  drawing guide's matrix, the API overview, and an example page.
+- **Metal**: the four signatures are announced on `MetalBackend` as
+  `NoBackend` stubs annotated `// M2′ (indexed)`; the implementation is the
+  Metal draw milestone's.
+- Tests (8 new, `#[serial]`, self-skipping without a device):
+  `draw_indexed_renders_quad` (full-coverage readback), the `u32` twin,
+  `draw_indexed_instanced_two_instances`, `draw_indexed_textured_quads`
+  (two atlas regions over one per-draw set-0 bind), the three guard cases,
+  and `index_type_maps_to_vulkan_index_type`.
+- **Known substrate finding (recorded, not worked around):**
+  `VUID-vkCmdBindIndexBuffer-buffer-08784` fires on every indexed draw under
+  `VK_LAYER_KHRONOS_validation`, because zunesha 0.3.0's `buffer_usage()`
+  requests `STORAGE | VERTEX | TRANSFER_SRC | TRANSFER_DST` but **not**
+  `INDEX_BUFFER`, and buffer usage is immutable after creation. The fix
+  belongs in Zunesha (one flag + a release); no Goldenweek-side path exists
+  without a second, non-zunesha buffer kind.
+
 ### Fixed — per-image present semaphores retire the 00067 latency race
 
 - **One binary `render_finished` semaphore per swapchain image** (was a

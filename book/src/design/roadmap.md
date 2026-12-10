@@ -13,7 +13,8 @@ swapchain + frame lifecycle, WGSL→SPIR-V pipelines (naga) with
 compile-time validation, verified draw + `read_pixels`, depth testing +
 blending, swapchain resize/recreate, textures and sampled images (M1),
 instanced draws + the zero-copy import seam over `zunesha`
-`owns_buffer` (M3). Each milestone merged behind a converged review loop
+`owns_buffer` (M3), and indexed draws in all four forms (M3 follow-on,
+`M3′`). Each milestone merged behind a converged review loop
 (M1: 13 rounds, 21 findings; M3: 2 rounds). Metal is staged behind
 Zunesha-Metal (substrate-first sequencing).
 
@@ -68,6 +69,14 @@ latter. Goldenweek never learns about DrawOps, scenes, or styles.
 - **M3 — Instanced & dynamic vertex batches**
   Instanced draws + vertex streams from compute-filled buffers (the existing
   `zunesha::Buffer` zero-copy seam). Serves DrawOp diff batches.
+- **Indexed drawing — M3 follow-on** *(not a numbered milestone; M4 keeps
+  its meaning)*
+  `draw_indexed{,_textured,_instanced,_instanced_textured}` over
+  `IndexRange { ty, offset, count }` — the 4-vertices/6-indices sprite
+  shape that Miriami's DrawOp batches actually produce. Blocked-on-substrate
+  note: validation reports `VUID-vkCmdBindIndexBuffer-buffer-08784` because
+  zunesha 0.3.0's buffer usage flags omit `INDEX_BUFFER` (see CHANGELOG);
+  the fix is a Zunesha release, not a Goldenweek workaround.
 - **M4 — Multi-surface / multi-window**
   Validate N `VulkanBackend`s (one per surface) over one shared Zunesha
   device; per-surface frame state today is backend-owned, so this is
