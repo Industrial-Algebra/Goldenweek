@@ -54,8 +54,9 @@ use ash::{Entry, ext, khr, vk};
 use crate::frame::{Frame, FrameInner};
 use crate::reflect::{validate_vertex_bindings, vertex_stage_input_locations};
 use crate::{
-    CullMode, FilterMode, GpuBuffer, GraphicsError, PipelineConfig, RenderPipeline, Result,
-    SurfaceHandle, Texture, TextureDesc, Topology, VertexFormat, VertexInputRate,
+    CullMode, FilterMode, GpuBuffer, GraphicsError, IndexRange, IndexType, PipelineConfig,
+    RenderPipeline, Result, SurfaceHandle, Texture, TextureDesc, Topology, VertexFormat,
+    VertexInputRate,
 };
 use zunesha::Device;
 
@@ -145,6 +146,64 @@ fn to_vk_input_rate(rate: VertexInputRate) -> vk::VertexInputRate {
         VertexInputRate::Vertex => vk::VertexInputRate::VERTEX,
         VertexInputRate::Instance => vk::VertexInputRate::INSTANCE,
     }
+}
+
+/// Map [`IndexType`] to Vulkan index types (M3′). Both are core Vulkan 1.0 —
+/// no feature, no extension, no per-device query.
+fn to_vk_index_type(ty: IndexType) -> vk::IndexType {
+    match ty {
+        IndexType::U16 => vk::IndexType::UINT16,
+        IndexType::U32 => vk::IndexType::UINT32,
+    }
+}
+
+// ── Indexed-draw validation (M3′) ────────────────────────────────
+
+/// Validate an indexed draw's [`IndexRange`] against its index buffer.
+///
+/// Runs BEFORE any Vulkan command is recorded — the imported-buffer precedent:
+/// a spec-invalid range must be a Goldenweek error, never a validation-layer
+/// finding or a GPU read past the buffer end. Three rules:
+///
+/// 1. `offset` is a multiple of the index type's size (the 2-/4-byte index
+///    alignment rule — `vkCmdBindIndexBuffer`'s offset must satisfy it),
+/// 2. `offset + count * size` fits inside the buffer,
+/// 3. `count` is non-zero (a zero-index draw would record no work).
+///
+/// Rule 2 applies only when the byte size is KNOWN. `GpuBuffer::len` is the
+/// upload size for a buffer Goldenweek created, but zunesha exposes no size
+/// accessor, so an IMPORTED buffer arrives with `len == 0` (unknown). Such a
+/// buffer is checked for alignment and count only — the imported-buffer
+/// precedent (validation by the substrate's provenance checks, not by bytes)
+/// rather than refusing a legal import whose size Goldenweek cannot read.
+fn validate_index_range(indices: &GpuBuffer, index: IndexRange) -> Result<()> {
+    let elem_size = u64::from(index.ty.byte_size());
+    let offset = u64::from(index.offset);
+    if offset % elem_size != 0 {
+        return Err(GraphicsError::InvalidDraw {
+            message: format!(
+                "index buffer offset {offset} is not {elem_size}-byte aligned for {:?} indices",
+                index.ty
+            ),
+        });
+    }
+    if index.count == 0 {
+        return Err(GraphicsError::InvalidDraw {
+            message: "index count must be non-zero (a zero-index draw records no work)".into(),
+        });
+    }
+    if indices.len != 0 {
+        let end = offset + u64::from(index.count) * elem_size;
+        if end > indices.len as u64 {
+            return Err(GraphicsError::InvalidDraw {
+                message: format!(
+                    "index range [{offset}, {end}) runs past the end of the {}-byte index \n                    buffer ({:?} indices, count {})",
+                    indices.len, index.ty, index.count
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Map [`CompareOp`](crate::CompareOp) to Vulkan compare ops.
@@ -3782,6 +3841,530 @@ impl<'a> VulkanBackend<'a> {
         Ok(())
     }
 
+    /// Record an INDEXED draw call into `frame` (M3′, the M3 follow-on).
+    ///
+    /// `indices` is bound with `vkCmdBindIndexBuffer` at `index.offset`/
+    /// `index.ty`, then `vkCmdDrawIndexed(index.count, 1, 0, 0, 0)` is
+    /// recorded — the index count IS the draw count, so there is no
+    /// `vertex_count`.
+    ///
+    /// Guards mirror [`Self::draw`] (owner validation, draw arity) and add
+    /// `validate_index_range`; all of them run BEFORE any Vulkan command, so
+    /// a bad range records nothing. Retention: BOTH buffers and the pipeline
+    /// register in the retention registry — an index buffer dropped mid-
+    /// recording retires to the graveyard exactly like a vertex buffer.
+    pub fn draw_indexed(
+        &self,
+        frame: &mut Frame,
+        pipeline: &RenderPipeline,
+        vertices: &GpuBuffer,
+        indices: &GpuBuffer,
+        index: IndexRange,
+    ) -> Result<()> {
+        let Some(frame_index) = frame.peek_index() else {
+            return Err(GraphicsError::InvalidDraw {
+                message: "frame has no acquired image (already presented?)".into(),
+            });
+        };
+        let pipeline_inner =
+            // Safety: `raw` was produced by `Box::into_raw::<VulkanPipelineInner>`
+            // in `compile_render_pipeline` and is still valid.
+            unsafe { &*(pipeline.raw as *const VulkanPipelineInner) };
+        // Safety: `raw` was produced by `Box::into_raw<GpuBufferInner>` in
+        // `create_buffer` / `import_zunesha_buffer` and is still valid.
+        let vertex_inner = unsafe { &*(vertices.raw as *const GpuBufferInner) };
+        let index_inner = unsafe { &*(indices.raw as *const GpuBufferInner) };
+        // Owner validation (round 10, P1) for BOTH buffers: a destructor
+        // consults the registry baked into its inner (the OWNER's) — a
+        // foreign handle would register here but never be retained for THIS
+        // recording.
+        if !Arc::ptr_eq(&vertex_inner.retention, &self.buffer_retention) {
+            return Err(GraphicsError::InvalidDraw {
+                message: "vertex buffer belongs to a different backend".into(),
+            });
+        }
+        if !Arc::ptr_eq(&index_inner.retention, &self.buffer_retention) {
+            return Err(GraphicsError::InvalidDraw {
+                message: "index buffer belongs to a different backend".into(),
+            });
+        }
+        match &pipeline_inner.retention {
+            Some(r) if Arc::ptr_eq(r, &self.buffer_retention) => {}
+            _ => {
+                return Err(GraphicsError::InvalidDraw {
+                    message: "pipeline belongs to a different backend".into(),
+                });
+            }
+        }
+        // Draw arity (M3): a pipeline that consumes per-instance data cannot
+        // be drawn by the single-stream path — the instance stream would be
+        // unbound.
+        if pipeline_inner.instance_binding.is_some() {
+            return Err(GraphicsError::InvalidDraw {
+                message: "pipeline requires instances — it declares an Instance-rate vertex \
+                          binding; use draw_indexed_instanced"
+                    .into(),
+            });
+        }
+        // Index-range guards (M3′): misalignment / overrun / zero count are
+        // refused here, before ANY Vulkan command is recorded.
+        validate_index_range(indices, index)?;
+        let vertex_buffer = self.zunesha_device.raw_buffer(&vertex_inner.buffer);
+        let index_buffer = self.zunesha_device.raw_buffer(&index_inner.buffer);
+        {
+            // Retain: the pending recording references BOTH buffers and the
+            // pipeline — a public drop before completion must retire into the
+            // graveyard, and a poisoned (unconfirmable) frame must LEAK them
+            // (round 9, P1). Lock order: render (held) → retention — never
+            // reversed; the guard is released before the render lock below.
+            let mut retention = self.buffer_retention.lock().expect("buffer retention lock");
+            retention.bound.insert(vertices.raw as usize);
+            retention.bound.insert(indices.raw as usize);
+            retention.bound_pipelines.insert(pipeline.raw as usize);
+        }
+
+        let render = self.render.lock().expect("render state lock");
+        Self::check_not_broken(&render)?;
+        if !matches!(render.phase, RenderPhase::Open(i) if i == frame_index) {
+            return Err(GraphicsError::InvalidDraw {
+                message: format!(
+                    "frame {frame_index} is not the frame being recorded ({:?})",
+                    render.phase
+                ),
+            });
+        }
+
+        unsafe {
+            self.device.cmd_bind_pipeline(
+                render.cmd,
+                vk::PipelineBindPoint::GRAPHICS,
+                pipeline_inner.pipeline,
+            );
+            self.device.cmd_bind_vertex_buffers(
+                render.cmd,
+                pipeline_inner.vertex_binding.unwrap_or(0),
+                std::slice::from_ref(&vertex_buffer),
+                &[0],
+            );
+            self.device.cmd_bind_index_buffer(
+                render.cmd,
+                index_buffer,
+                u64::from(index.offset),
+                to_vk_index_type(index.ty),
+            );
+            self.device
+                .cmd_draw_indexed(render.cmd, index.count, 1, 0, 0, 0);
+        }
+        Ok(())
+    }
+
+    /// Record an INDEXED textured draw into `frame` (M3′): the M1 texture set
+    /// (set 0) plus the index buffer. Identical guards to
+    /// [`Self::draw_indexed`], with the texture's owner check and
+    /// bound-registration from [`Self::draw_textured`].
+    pub fn draw_indexed_textured(
+        &self,
+        frame: &mut Frame,
+        pipeline: &RenderPipeline,
+        vertices: &GpuBuffer,
+        indices: &GpuBuffer,
+        index: IndexRange,
+        texture: &Texture,
+    ) -> Result<()> {
+        let Some(frame_index) = frame.peek_index() else {
+            return Err(GraphicsError::InvalidDraw {
+                message: "frame has no acquired image (already presented?)".into(),
+            });
+        };
+        let pipeline_inner =
+            // Safety: `raw` was produced by `Box::into_raw::<VulkanPipelineInner>`
+            // in `compile_render_pipeline` and is still valid.
+            unsafe { &*(pipeline.raw as *const VulkanPipelineInner) };
+        // Safety: `raw` was produced by `Box::into_raw<GpuBufferInner>` in
+        // `create_buffer` / `import_zunesha_buffer` and is still valid.
+        let vertex_inner = unsafe { &*(vertices.raw as *const GpuBufferInner) };
+        let index_inner = unsafe { &*(indices.raw as *const GpuBufferInner) };
+        // Owner validation (round 10, P1) for BOTH buffers.
+        if !Arc::ptr_eq(&vertex_inner.retention, &self.buffer_retention) {
+            return Err(GraphicsError::InvalidDraw {
+                message: "vertex buffer belongs to a different backend".into(),
+            });
+        }
+        if !Arc::ptr_eq(&index_inner.retention, &self.buffer_retention) {
+            return Err(GraphicsError::InvalidDraw {
+                message: "index buffer belongs to a different backend".into(),
+            });
+        }
+        match &pipeline_inner.retention {
+            Some(r) if Arc::ptr_eq(r, &self.buffer_retention) => {}
+            _ => {
+                return Err(GraphicsError::InvalidDraw {
+                    message: "pipeline belongs to a different backend".into(),
+                });
+            }
+        }
+        // Draw arity (M3): see `draw` — an instanced pipeline cannot be
+        // drawn by a single-stream path.
+        if pipeline_inner.instance_binding.is_some() {
+            return Err(GraphicsError::InvalidDraw {
+                message: "pipeline requires instances — it declares an Instance-rate vertex \
+                          binding; use draw_indexed_instanced_textured"
+                    .into(),
+            });
+        }
+        // Index-range guards (M3′): before any Vulkan command.
+        validate_index_range(indices, index)?;
+        // Safety: `raw` was produced by `Box::into_raw::<VulkanTextureInner>`
+        // in `create_texture` and is still valid.
+        let texture_inner = unsafe { &*(texture.raw as *const VulkanTextureInner) };
+        // Foreign textures are rejected (review round 4, P1) — see
+        // `draw_textured`. Checked BEFORE the retention inserts so a refused
+        // draw changes no registry state.
+        if !Arc::ptr_eq(&texture_inner.bindings, &self.texture_bindings) {
+            return Err(GraphicsError::InvalidDraw {
+                message: "texture was created by a different backend — \ncross-backend texture use is not supported; create the texture with the backend that draws it".into(),
+            });
+        }
+        let vertex_buffer = self.zunesha_device.raw_buffer(&vertex_inner.buffer);
+        let index_buffer = self.zunesha_device.raw_buffer(&index_inner.buffer);
+        {
+            // Retain BOTH buffers + the pipeline (round 9, P1) — same
+            // discipline as the other draw paths.
+            let mut retention = self.buffer_retention.lock().expect("buffer retention lock");
+            retention.bound.insert(vertices.raw as usize);
+            retention.bound.insert(indices.raw as usize);
+            retention.bound_pipelines.insert(pipeline.raw as usize);
+        }
+
+        let render = self.render.lock().expect("render state lock");
+        Self::check_not_broken(&render)?;
+        if !matches!(render.phase, RenderPhase::Open(i) if i == frame_index) {
+            return Err(GraphicsError::InvalidDraw {
+                message: format!(
+                    "frame {frame_index} is not the frame being recorded ({:?})",
+                    render.phase
+                ),
+            });
+        }
+
+        unsafe {
+            // Texture bound into this recording (review round 1, P1).
+            // Lock order: render (held) → bindings — never reversed.
+            self.texture_bindings
+                .lock()
+                .expect("texture bindings lock")
+                .bound
+                .insert(texture.raw as usize);
+            self.device.cmd_bind_pipeline(
+                render.cmd,
+                vk::PipelineBindPoint::GRAPHICS,
+                pipeline_inner.pipeline,
+            );
+            // Set 0 = the texture set (binding 0 image, binding 1 sampler).
+            self.device.cmd_bind_descriptor_sets(
+                render.cmd,
+                vk::PipelineBindPoint::GRAPHICS,
+                pipeline_inner.layout,
+                0,
+                std::slice::from_ref(&texture_inner.set),
+                &[],
+            );
+            self.device.cmd_bind_vertex_buffers(
+                render.cmd,
+                pipeline_inner.vertex_binding.unwrap_or(0),
+                std::slice::from_ref(&vertex_buffer),
+                &[0],
+            );
+            self.device.cmd_bind_index_buffer(
+                render.cmd,
+                index_buffer,
+                u64::from(index.offset),
+                to_vk_index_type(index.ty),
+            );
+            self.device
+                .cmd_draw_indexed(render.cmd, index.count, 1, 0, 0, 0);
+        }
+        Ok(())
+    }
+
+    /// Record an INDEXED instanced draw into `frame` (M3′): the M3 instance
+    /// stream plus the index buffer.
+    ///
+    /// Identical guards to [`Self::draw_instanced`] (an Instance-rate binding
+    /// is required, zero instances is refused), plus
+    /// `validate_index_range`. Retention covers BOTH streams, the index
+    /// buffer, and the pipeline.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_indexed_instanced(
+        &self,
+        frame: &mut Frame,
+        pipeline: &RenderPipeline,
+        vertices: &GpuBuffer,
+        instances: &GpuBuffer,
+        indices: &GpuBuffer,
+        index: IndexRange,
+        instance_count: u32,
+    ) -> Result<()> {
+        let Some(frame_index) = frame.peek_index() else {
+            return Err(GraphicsError::InvalidDraw {
+                message: "frame has no acquired image (already presented?)".into(),
+            });
+        };
+        let pipeline_inner =
+            // Safety: `raw` was produced by `Box::into_raw::<VulkanPipelineInner>`
+            // in `compile_render_pipeline` and is still valid.
+            unsafe { &*(pipeline.raw as *const VulkanPipelineInner) };
+        // Safety: `raw` was produced by `Box::into_raw<GpuBufferInner>` in
+        // `create_buffer` / `import_zunesha_buffer` and is still valid.
+        let vertex_inner = unsafe { &*(vertices.raw as *const GpuBufferInner) };
+        let instance_inner = unsafe { &*(instances.raw as *const GpuBufferInner) };
+        let index_inner = unsafe { &*(indices.raw as *const GpuBufferInner) };
+        // Owner validation (round 10, P1) for all three buffers.
+        if !Arc::ptr_eq(&vertex_inner.retention, &self.buffer_retention) {
+            return Err(GraphicsError::InvalidDraw {
+                message: "vertex buffer belongs to a different backend".into(),
+            });
+        }
+        if !Arc::ptr_eq(&instance_inner.retention, &self.buffer_retention) {
+            return Err(GraphicsError::InvalidDraw {
+                message: "instance buffer belongs to a different backend".into(),
+            });
+        }
+        if !Arc::ptr_eq(&index_inner.retention, &self.buffer_retention) {
+            return Err(GraphicsError::InvalidDraw {
+                message: "index buffer belongs to a different backend".into(),
+            });
+        }
+        match &pipeline_inner.retention {
+            Some(r) if Arc::ptr_eq(r, &self.buffer_retention) => {}
+            _ => {
+                return Err(GraphicsError::InvalidDraw {
+                    message: "pipeline belongs to a different backend".into(),
+                });
+            }
+        }
+        // Draw arity (M3): an instanced draw needs an Instance-rate binding
+        // to bind `instances` at, and a zero-instance draw records no work.
+        let Some(instance_binding) = pipeline_inner.instance_binding else {
+            return Err(GraphicsError::InvalidDraw {
+                message: "pipeline has no instance binding — draw_indexed_instanced requires an \
+                          Instance-rate vertex binding in the pipeline config"
+                    .into(),
+            });
+        };
+        if instance_count == 0 {
+            return Err(GraphicsError::InvalidDraw {
+                message: "instance_count must be non-zero".into(),
+            });
+        }
+        // Index-range guards (M3′): before any Vulkan command.
+        validate_index_range(indices, index)?;
+        let vertex_buffer = self.zunesha_device.raw_buffer(&vertex_inner.buffer);
+        let instance_buffer = self.zunesha_device.raw_buffer(&instance_inner.buffer);
+        let index_buffer = self.zunesha_device.raw_buffer(&index_inner.buffer);
+        {
+            // Retain ALL THREE buffers + the pipeline (round 9, P1).
+            let mut retention = self.buffer_retention.lock().expect("buffer retention lock");
+            retention.bound.insert(vertices.raw as usize);
+            retention.bound.insert(instances.raw as usize);
+            retention.bound.insert(indices.raw as usize);
+            retention.bound_pipelines.insert(pipeline.raw as usize);
+        }
+
+        let render = self.render.lock().expect("render state lock");
+        Self::check_not_broken(&render)?;
+        if !matches!(render.phase, RenderPhase::Open(i) if i == frame_index) {
+            return Err(GraphicsError::InvalidDraw {
+                message: format!(
+                    "frame {frame_index} is not the frame being recorded ({:?})",
+                    render.phase
+                ),
+            });
+        }
+
+        unsafe {
+            self.device.cmd_bind_pipeline(
+                render.cmd,
+                vk::PipelineBindPoint::GRAPHICS,
+                pipeline_inner.pipeline,
+            );
+            if let Some(binding) = pipeline_inner.vertex_binding {
+                self.device.cmd_bind_vertex_buffers(
+                    render.cmd,
+                    binding,
+                    std::slice::from_ref(&vertex_buffer),
+                    &[0],
+                );
+            }
+            self.device.cmd_bind_vertex_buffers(
+                render.cmd,
+                instance_binding,
+                std::slice::from_ref(&instance_buffer),
+                &[0],
+            );
+            self.device.cmd_bind_index_buffer(
+                render.cmd,
+                index_buffer,
+                u64::from(index.offset),
+                to_vk_index_type(index.ty),
+            );
+            self.device
+                .cmd_draw_indexed(render.cmd, index.count, instance_count, 0, 0, 0);
+        }
+        Ok(())
+    }
+
+    /// Record an INDEXED instanced TEXTURED draw into `frame` (M3′) — the
+    /// complete surface: instance stream + index buffer + the M1 texture set.
+    ///
+    /// Guards: [`Self::draw_indexed_instanced`]'s arity and index-range rules
+    /// plus [`Self::draw_textured`]'s texture owner check. Retention covers all
+    /// three buffers, the pipeline, and the texture.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_indexed_instanced_textured(
+        &self,
+        frame: &mut Frame,
+        pipeline: &RenderPipeline,
+        vertices: &GpuBuffer,
+        instances: &GpuBuffer,
+        indices: &GpuBuffer,
+        index: IndexRange,
+        instance_count: u32,
+        texture: &Texture,
+    ) -> Result<()> {
+        let Some(frame_index) = frame.peek_index() else {
+            return Err(GraphicsError::InvalidDraw {
+                message: "frame has no acquired image (already presented?)".into(),
+            });
+        };
+        let pipeline_inner =
+            // Safety: `raw` was produced by `Box::into_raw::<VulkanPipelineInner>`
+            // in `compile_render_pipeline` and is still valid.
+            unsafe { &*(pipeline.raw as *const VulkanPipelineInner) };
+        // Safety: `raw` was produced by `Box::into_raw<GpuBufferInner>` in
+        // `create_buffer` / `import_zunesha_buffer` and is still valid.
+        let vertex_inner = unsafe { &*(vertices.raw as *const GpuBufferInner) };
+        let instance_inner = unsafe { &*(instances.raw as *const GpuBufferInner) };
+        let index_inner = unsafe { &*(indices.raw as *const GpuBufferInner) };
+        // Owner validation (round 10, P1) for all three buffers.
+        if !Arc::ptr_eq(&vertex_inner.retention, &self.buffer_retention) {
+            return Err(GraphicsError::InvalidDraw {
+                message: "vertex buffer belongs to a different backend".into(),
+            });
+        }
+        if !Arc::ptr_eq(&instance_inner.retention, &self.buffer_retention) {
+            return Err(GraphicsError::InvalidDraw {
+                message: "instance buffer belongs to a different backend".into(),
+            });
+        }
+        if !Arc::ptr_eq(&index_inner.retention, &self.buffer_retention) {
+            return Err(GraphicsError::InvalidDraw {
+                message: "index buffer belongs to a different backend".into(),
+            });
+        }
+        match &pipeline_inner.retention {
+            Some(r) if Arc::ptr_eq(r, &self.buffer_retention) => {}
+            _ => {
+                return Err(GraphicsError::InvalidDraw {
+                    message: "pipeline belongs to a different backend".into(),
+                });
+            }
+        }
+        // Draw arity (M3): same two rules as `draw_instanced`.
+        let Some(instance_binding) = pipeline_inner.instance_binding else {
+            return Err(GraphicsError::InvalidDraw {
+                message: "pipeline has no instance binding — draw_indexed_instanced_textured \
+                          requires an Instance-rate vertex binding in the pipeline config"
+                    .into(),
+            });
+        };
+        if instance_count == 0 {
+            return Err(GraphicsError::InvalidDraw {
+                message: "instance_count must be non-zero".into(),
+            });
+        }
+        // Index-range guards (M3′): before any Vulkan command.
+        validate_index_range(indices, index)?;
+        // Safety: `raw` was produced by `Box::into_raw::<VulkanTextureInner>`
+        // in `create_texture` and is still valid.
+        let texture_inner = unsafe { &*(texture.raw as *const VulkanTextureInner) };
+        // Foreign textures are rejected (review round 4, P1) — see
+        // `draw_textured`; checked before the retention inserts.
+        if !Arc::ptr_eq(&texture_inner.bindings, &self.texture_bindings) {
+            return Err(GraphicsError::InvalidDraw {
+                message: "texture was created by a different backend — \ncross-backend texture use is not supported; create the texture with the backend that draws it".into(),
+            });
+        }
+        let vertex_buffer = self.zunesha_device.raw_buffer(&vertex_inner.buffer);
+        let instance_buffer = self.zunesha_device.raw_buffer(&instance_inner.buffer);
+        let index_buffer = self.zunesha_device.raw_buffer(&index_inner.buffer);
+        {
+            // Retain ALL THREE buffers + the pipeline (round 9, P1).
+            let mut retention = self.buffer_retention.lock().expect("buffer retention lock");
+            retention.bound.insert(vertices.raw as usize);
+            retention.bound.insert(instances.raw as usize);
+            retention.bound.insert(indices.raw as usize);
+            retention.bound_pipelines.insert(pipeline.raw as usize);
+        }
+
+        let render = self.render.lock().expect("render state lock");
+        Self::check_not_broken(&render)?;
+        if !matches!(render.phase, RenderPhase::Open(i) if i == frame_index) {
+            return Err(GraphicsError::InvalidDraw {
+                message: format!(
+                    "frame {frame_index} is not the frame being recorded ({:?})",
+                    render.phase
+                ),
+            });
+        }
+
+        unsafe {
+            // Texture bound into this recording (review round 1, P1).
+            // Lock order: render (held) → bindings — never reversed.
+            self.texture_bindings
+                .lock()
+                .expect("texture bindings lock")
+                .bound
+                .insert(texture.raw as usize);
+            self.device.cmd_bind_pipeline(
+                render.cmd,
+                vk::PipelineBindPoint::GRAPHICS,
+                pipeline_inner.pipeline,
+            );
+            self.device.cmd_bind_descriptor_sets(
+                render.cmd,
+                vk::PipelineBindPoint::GRAPHICS,
+                pipeline_inner.layout,
+                0,
+                std::slice::from_ref(&texture_inner.set),
+                &[],
+            );
+            if let Some(binding) = pipeline_inner.vertex_binding {
+                self.device.cmd_bind_vertex_buffers(
+                    render.cmd,
+                    binding,
+                    std::slice::from_ref(&vertex_buffer),
+                    &[0],
+                );
+            }
+            self.device.cmd_bind_vertex_buffers(
+                render.cmd,
+                instance_binding,
+                std::slice::from_ref(&instance_buffer),
+                &[0],
+            );
+            self.device.cmd_bind_index_buffer(
+                render.cmd,
+                index_buffer,
+                u64::from(index.offset),
+                to_vk_index_type(index.ty),
+            );
+            self.device
+                .cmd_draw_indexed(render.cmd, index.count, instance_count, 0, 0, 0);
+        }
+        Ok(())
+    }
+
     /// The present semaphore for `index`'s swapchain image.
     ///
     /// NOT a queue operation and not a lock: it only indexes the per-image
@@ -4265,6 +4848,78 @@ impl crate::GraphicsBackend for VulkanBackend<'_> {
         )
     }
 
+    fn draw_indexed(
+        &self,
+        frame: &mut Frame,
+        pipeline: &RenderPipeline,
+        vertices: &GpuBuffer,
+        indices: &GpuBuffer,
+        index: IndexRange,
+    ) -> Result<()> {
+        VulkanBackend::draw_indexed(self, frame, pipeline, vertices, indices, index)
+    }
+
+    fn draw_indexed_textured(
+        &self,
+        frame: &mut Frame,
+        pipeline: &RenderPipeline,
+        vertices: &GpuBuffer,
+        indices: &GpuBuffer,
+        index: IndexRange,
+        texture: &Texture,
+    ) -> Result<()> {
+        VulkanBackend::draw_indexed_textured(
+            self, frame, pipeline, vertices, indices, index, texture,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_indexed_instanced(
+        &self,
+        frame: &mut Frame,
+        pipeline: &RenderPipeline,
+        vertices: &GpuBuffer,
+        instances: &GpuBuffer,
+        indices: &GpuBuffer,
+        index: IndexRange,
+        instance_count: u32,
+    ) -> Result<()> {
+        VulkanBackend::draw_indexed_instanced(
+            self,
+            frame,
+            pipeline,
+            vertices,
+            instances,
+            indices,
+            index,
+            instance_count,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_indexed_instanced_textured(
+        &self,
+        frame: &mut Frame,
+        pipeline: &RenderPipeline,
+        vertices: &GpuBuffer,
+        instances: &GpuBuffer,
+        indices: &GpuBuffer,
+        index: IndexRange,
+        instance_count: u32,
+        texture: &Texture,
+    ) -> Result<()> {
+        VulkanBackend::draw_indexed_instanced_textured(
+            self,
+            frame,
+            pipeline,
+            vertices,
+            instances,
+            indices,
+            index,
+            instance_count,
+            texture,
+        )
+    }
     fn acquire_frame(&self) -> Result<Frame> {
         VulkanBackend::acquire_frame(self)
     }
@@ -6391,7 +7046,10 @@ fn vs_main(input: Input) -> VOut {
         let w = backend.extent().width as usize;
         let h = backend.extent().height as usize;
         let magenta = readback_texel(&backend, [255, 0, 255, 255]);
-        let magenta_count = pixels.chunks_exact(4).filter(|c| c[0..4] == magenta).count();
+        let magenta_count = pixels
+            .chunks_exact(4)
+            .filter(|c| c[0..4] == magenta)
+            .count();
         println!("indexed quad: {magenta_count} / {} pixels magenta", w * h);
         assert_eq!(
             magenta_count,
@@ -6442,7 +7100,10 @@ fn vs_main(input: Input) -> VOut {
         let w = backend.extent().width as usize;
         let h = backend.extent().height as usize;
         let magenta = readback_texel(&backend, [255, 0, 255, 255]);
-        let magenta_count = pixels.chunks_exact(4).filter(|c| c[0..4] == magenta).count();
+        let magenta_count = pixels
+            .chunks_exact(4)
+            .filter(|c| c[0..4] == magenta)
+            .count();
         assert_eq!(
             magenta_count,
             w * h,
@@ -6524,13 +7185,7 @@ fn vs_main(input: Input) -> VOut {
             ..textured_config()
         };
         let pipeline = backend
-            .compile_render_pipeline(
-                "vs_main",
-                TEXTURED_VERT,
-                "fs_main",
-                TEXTURED_FRAG,
-                &config,
-            )
+            .compile_render_pipeline("vs_main", TEXTURED_VERT, "fs_main", TEXTURED_FRAG, &config)
             .expect("indexed textured pipeline");
         let texture = backend
             .create_texture(
@@ -6653,18 +7308,17 @@ fn vs_main(input: Input) -> VOut {
             .expect("index buffer");
         let mut frame = backend.acquire_frame().expect("acquire");
         // 12 bytes of indices: u16 offset 8 + 6 indices = 20; u32 count 4 = 16.
-        for (ty, offset, count) in [(crate::IndexType::U16, 8u32, 6u32), (crate::IndexType::U32, 0, 4)] {
+        for (ty, offset, count) in [
+            (crate::IndexType::U16, 8u32, 6u32),
+            (crate::IndexType::U32, 0, 4),
+        ] {
             let err = backend
                 .draw_indexed(
                     &mut frame,
                     &pipeline,
                     &vb,
                     &ib,
-                    crate::IndexRange {
-                        ty,
-                        offset,
-                        count,
-                    },
+                    crate::IndexRange { ty, offset, count },
                 )
                 .expect_err("an index range past the buffer end must be rejected");
             assert!(

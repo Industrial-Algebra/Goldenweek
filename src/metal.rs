@@ -446,6 +446,62 @@ impl crate::GraphicsBackend for MetalBackend<'_> {
         Err(GraphicsError::NoBackend) // M4′
     }
 
+    // M2′ (indexed): the trait surface only — the indexed draws land with the
+    // Metal draw milestone. `IndexRange::offset` becomes
+    // `indexBufferOffset:` and `ty` picks `MTLIndexType::UInt16` /
+    // `UInt32` there.
+    fn draw_indexed(
+        &self,
+        _frame: &mut Frame,
+        _pipeline: &crate::RenderPipeline,
+        _vertices: &crate::GpuBuffer,
+        _indices: &crate::GpuBuffer,
+        _index: crate::IndexRange,
+    ) -> Result<()> {
+        Err(GraphicsError::NoBackend) // M2′ (indexed)
+    }
+
+    fn draw_indexed_textured(
+        &self,
+        _frame: &mut Frame,
+        _pipeline: &crate::RenderPipeline,
+        _vertices: &crate::GpuBuffer,
+        _indices: &crate::GpuBuffer,
+        _index: crate::IndexRange,
+        _texture: &crate::Texture,
+    ) -> Result<()> {
+        Err(GraphicsError::NoBackend) // M2′ (indexed)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_indexed_instanced(
+        &self,
+        _frame: &mut Frame,
+        _pipeline: &crate::RenderPipeline,
+        _vertices: &crate::GpuBuffer,
+        _instances: &crate::GpuBuffer,
+        _indices: &crate::GpuBuffer,
+        _index: crate::IndexRange,
+        _instance_count: u32,
+    ) -> Result<()> {
+        Err(GraphicsError::NoBackend) // M2′ (indexed)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_indexed_instanced_textured(
+        &self,
+        _frame: &mut Frame,
+        _pipeline: &crate::RenderPipeline,
+        _vertices: &crate::GpuBuffer,
+        _instances: &crate::GpuBuffer,
+        _indices: &crate::GpuBuffer,
+        _index: crate::IndexRange,
+        _instance_count: u32,
+        _texture: &crate::Texture,
+    ) -> Result<()> {
+        Err(GraphicsError::NoBackend) // M2′ (indexed)
+    }
+
     fn draw(
         &self,
         _frame: &mut Frame,

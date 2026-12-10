@@ -312,6 +312,55 @@ pub struct VertexBindingLayout {
     pub attributes: Vec<VertexAttribute>,
 }
 
+// ── Index buffers (M3′) ───────────────────────────────────────────
+
+/// Element width of an index buffer.
+///
+/// Both types are core Vulkan 1.0 (`VK_INDEX_TYPE_UINT16` /
+/// `VK_INDEX_TYPE_UINT32`) and core Metal — no feature or extension is
+/// involved. `U16` is the sprite-batch default: four shared vertices and six
+/// indices per quad rarely need more than 65 535 of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IndexType {
+    /// 16-bit indices — two bytes per index.
+    #[default]
+    U16,
+    /// 32-bit indices — four bytes per index.
+    U32,
+}
+
+impl IndexType {
+    /// Size in bytes of one index of this type.
+    #[must_use]
+    pub const fn byte_size(self) -> u32 {
+        match self {
+            IndexType::U16 => 2,
+            IndexType::U32 => 4,
+        }
+    }
+}
+
+/// Index-buffer view for an indexed draw (M3′).
+///
+/// `offset` is in **bytes** from the buffer start (Vulkan binds it directly as
+/// the index-buffer offset; Metal uses it as `indexBufferOffset`). `count` is
+/// the number of *indices* — the index count IS the draw count, which is why
+/// the indexed draw methods carry no `vertex_count`.
+///
+/// The index buffer is **not** a vertex binding:
+/// [`PipelineConfig::vertex_bindings`] still describes the vertex stream(s)
+/// only, and the index buffer is invisible to shader-input reflection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndexRange {
+    /// Element width of the indices.
+    pub ty: IndexType,
+    /// Byte offset of the first index from the buffer start. Must be a
+    /// multiple of [`IndexType::byte_size`].
+    pub offset: u32,
+    /// Number of indices to draw. Must be non-zero.
+    pub count: u32,
+}
+
 /// Graphics pipeline state compiled into a [`RenderPipeline`].
 ///
 /// v0.1 deliberately refuses depth/stencil, blend, and multisample state
@@ -652,6 +701,73 @@ pub trait GraphicsBackend: Sized {
         texture: &Texture,
     ) -> Result<()>;
 
+    /// Record an INDEXED draw call into `frame` (M3′, the M3 follow-on).
+    ///
+    /// Identical to [`draw`](Self::draw) except the vertex stream is indexed:
+    /// `indices` is bound as the index buffer at `index.offset` with
+    /// `index.ty`'s element width, and the draw consumes `index.count`
+    /// indices — the index count IS the draw count, so there is no
+    /// `vertex_count`. `pipeline.vertex_bindings` still describes the vertex
+    /// stream only; the index buffer is not a vertex binding.
+    fn draw_indexed(
+        &self,
+        frame: &mut Frame,
+        pipeline: &RenderPipeline,
+        vertices: &GpuBuffer,
+        indices: &GpuBuffer,
+        index: IndexRange,
+    ) -> Result<()>;
+
+    /// Record an INDEXED textured draw into `frame` (M3′).
+    ///
+    /// [`draw_indexed`](Self::draw_indexed) plus the M1 texture set: the
+    /// sampled image (binding 0) and sampler (binding 1) of `texture` are
+    /// bound as set 0.
+    fn draw_indexed_textured(
+        &self,
+        frame: &mut Frame,
+        pipeline: &RenderPipeline,
+        vertices: &GpuBuffer,
+        indices: &GpuBuffer,
+        index: IndexRange,
+        texture: &Texture,
+    ) -> Result<()>;
+
+    /// Record an INDEXED instanced draw into `frame` (M3′).
+    ///
+    /// The M3 instance stream plus the index buffer: `vertices` at the
+    /// pipeline's Vertex-rate binding, `instances` at its Instance-rate
+    /// binding, and `index.count` indices per instance.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_indexed_instanced(
+        &self,
+        frame: &mut Frame,
+        pipeline: &RenderPipeline,
+        vertices: &GpuBuffer,
+        instances: &GpuBuffer,
+        indices: &GpuBuffer,
+        index: IndexRange,
+        instance_count: u32,
+    ) -> Result<()>;
+
+    /// Record an INDEXED instanced textured draw into `frame` (M3′).
+    ///
+    /// The complete draw surface: instance stream + index buffer + the M1
+    /// texture set — the sprite-batch shape (shared geometry, per-instance
+    /// transform, one atlas).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_indexed_instanced_textured(
+        &self,
+        frame: &mut Frame,
+        pipeline: &RenderPipeline,
+        vertices: &GpuBuffer,
+        instances: &GpuBuffer,
+        indices: &GpuBuffer,
+        index: IndexRange,
+        instance_count: u32,
+        texture: &Texture,
+    ) -> Result<()>;
+
     /// Acquire the next frame for rendering.
     ///
     /// Blocks until a swapchain image is available. Returns [`Frame`],
@@ -752,6 +868,54 @@ impl GraphicsBackend for NoBackendStub {
         _vertices: &GpuBuffer,
         _instances: &GpuBuffer,
         _vertex_count: u32,
+        _instance_count: u32,
+        _texture: &Texture,
+    ) -> Result<()> {
+        Err(GraphicsError::NoBackend)
+    }
+    fn draw_indexed(
+        &self,
+        _frame: &mut Frame,
+        _pipeline: &RenderPipeline,
+        _vertices: &GpuBuffer,
+        _indices: &GpuBuffer,
+        _index: IndexRange,
+    ) -> Result<()> {
+        Err(GraphicsError::NoBackend)
+    }
+    fn draw_indexed_textured(
+        &self,
+        _frame: &mut Frame,
+        _pipeline: &RenderPipeline,
+        _vertices: &GpuBuffer,
+        _indices: &GpuBuffer,
+        _index: IndexRange,
+        _texture: &Texture,
+    ) -> Result<()> {
+        Err(GraphicsError::NoBackend)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn draw_indexed_instanced(
+        &self,
+        _frame: &mut Frame,
+        _pipeline: &RenderPipeline,
+        _vertices: &GpuBuffer,
+        _instances: &GpuBuffer,
+        _indices: &GpuBuffer,
+        _index: IndexRange,
+        _instance_count: u32,
+    ) -> Result<()> {
+        Err(GraphicsError::NoBackend)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn draw_indexed_instanced_textured(
+        &self,
+        _frame: &mut Frame,
+        _pipeline: &RenderPipeline,
+        _vertices: &GpuBuffer,
+        _instances: &GpuBuffer,
+        _indices: &GpuBuffer,
+        _index: IndexRange,
         _instance_count: u32,
         _texture: &Texture,
     ) -> Result<()> {
@@ -955,9 +1119,7 @@ mod tests {
             Err(GraphicsError::NoBackend)
         ));
         assert!(matches!(
-            stub.draw_indexed_textured(
-                &mut frame, &pipeline, &vertices, &indices, index, &texture
-            ),
+            stub.draw_indexed_textured(&mut frame, &pipeline, &vertices, &indices, index, &texture),
             Err(GraphicsError::NoBackend)
         ));
         assert!(matches!(
