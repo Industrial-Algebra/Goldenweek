@@ -416,6 +416,30 @@ unsafe fn build_vertex_descriptor(bindings: &[crate::VertexBindingLayout]) -> *m
 /// input topology class. **No depth, no blend, no cull** — depth/blend are
 /// rejected before this point (D4) and cull mode is render-encoder state,
 /// not a descriptor property (`MTLRenderCommandEncoder.h`).
+/// Build the pipeline state from two functions the caller holds +1 on, and
+/// CONSUME those +1s: on every return path (success or `PipelineFailed`)
+/// both functions have been released exactly once. This is the compile
+/// path's ownership contract, factored out so a test can hand it aliases it
+/// controls and observe the releases (a `vs`/`fs` leak inside
+/// `compile_render_pipeline` has no external observable otherwise — each
+/// compile mints a fresh library + functions; found by mutation in M1′
+/// in-session verify).
+///
+/// # Safety
+/// `vs`/`fs` are live `MTLFunction` +1s; `device` is a live `MTLDevice`.
+unsafe fn state_from_plus_one_functions(
+    device: *mut c_void,
+    vs: *mut c_void,
+    fs: *mut c_void,
+    bindings: &[crate::VertexBindingLayout],
+    config: &crate::PipelineConfig,
+) -> Result<*mut c_void> {
+    let state = unsafe { build_pipeline_state(device, vs, fs, bindings, config) };
+    release_objc(vs);
+    release_objc(fs);
+    state
+}
+
 unsafe fn build_pipeline_state(
     device: *mut c_void,
     vertex_fn: *mut c_void,
@@ -732,14 +756,7 @@ impl crate::GraphicsBackend for MetalBackend<'_> {
                     return Err(e);
                 }
             };
-            let state =
-                build_pipeline_state(self.raw_device, vs, fs, &config.vertex_bindings, config);
-            // The state (when it exists) holds what it needs; the compile
-            // path's own +1s on the two functions are released whatever the
-            // outcome.
-            release_objc(vs);
-            release_objc(fs);
-            state?
+            state_from_plus_one_functions(self.raw_device, vs, fs, &config.vertex_bindings, config)?
         };
         Ok(crate::RenderPipeline {
             raw: state,
@@ -1604,7 +1621,118 @@ struct Fin { @location(0) col: vec3<f32> }
     /// because the alias and the state hold references.
     #[test]
     #[serial]
-    fn pipeline_state_retains_functions_until_release() {
+    fn compile_path_consumes_both_function_plus_ones() {
+        // The leak test the owning helper was factored out for (M1′ in-
+        // session verify, by mutation: leaking `vs`/`fs` inside
+        // `compile_render_pipeline` left 47/47 green). `MTLDebugDevice`
+        // (MTL_DEBUG_LAYER=1) retains the functions itself while the state
+        // is built, which masks a delta-of-one across a SUCCESSFUL build —
+        // so the success half asserts the property the product relies on
+        // (the state outlives the functions, and the functions survive the
+        // compile path via the alias), and the PipelineFailed half — where
+        // nothing else retains — asserts the exact delta of one.
+        let Some(rig) = Rig::new() else { return };
+        let device = rig.device.raw_device();
+        let count = |p: *mut c_void| -> u64 {
+            let n: u64 = unsafe { msg_send![obj(p), retainCount] };
+            n
+        };
+        unsafe {
+            // --- success path ---
+            let vs = compile_function(device, "vs_main", TRIANGLE_VS, naga::ShaderStage::Vertex)
+                .expect("vertex function");
+            let fs = compile_function(device, "fs_main", TRIANGLE_FS, naga::ShaderStage::Fragment)
+                .expect("fragment function");
+            let _: () = msg_send![obj(vs), retain]; // alias
+            let _: () = msg_send![obj(fs), retain]; // alias
+            let state = state_from_plus_one_functions(
+                device,
+                vs,
+                fs,
+                &triangle_bindings(),
+                &triangle_config(),
+            )
+            .expect("pipeline state");
+            // Both functions are still alive (held by our alias, i.e. the
+            // compile path released no MORE than its own) …
+            assert!(
+                count(vs) >= 1 && count(fs) >= 1,
+                "functions survive via the alias"
+            );
+            // … and the state is self-contained: it outlives the functions
+            // once the aliases are gone too.
+            release_objc(vs);
+            release_objc(fs);
+            let n: u64 = msg_send![obj(state), retainCount];
+            assert!(
+                n >= 1,
+                "state is alive after its functions are gone (retainCount {n})"
+            );
+            release_objc(state);
+
+            // --- PipelineFailed path: a fragment whose colour output has too
+            //     few components for BGRA8Unorm — Metal rejects the pair at
+            //     `newRenderPipelineStateWithDescriptor:`. Nothing retained
+            //     the functions here, so the compile path's release is
+            //     exactly observable: each drops by exactly one.
+            let bad_fs = compile_function(
+                device,
+                "fs_main",
+                "@fragment fn fs_main() -> @location(0) f32 { return 1.0; }",
+                naga::ShaderStage::Fragment,
+            )
+            .expect("fragment function (too few components)");
+            let vs2 = compile_function(device, "vs_main", TRIANGLE_VS, naga::ShaderStage::Vertex)
+                .expect("vertex function");
+            let _: () = msg_send![obj(vs2), retain];
+            let _: () = msg_send![obj(bad_fs), retain];
+            let before = (count(vs2), count(bad_fs));
+            let r = state_from_plus_one_functions(
+                device,
+                vs2,
+                bad_fs,
+                &triangle_bindings(),
+                &triangle_config(),
+            );
+            let after = (count(vs2), count(bad_fs));
+            let err = r.expect_err("too-few-component fragment must fail pipeline creation");
+            assert!(
+                matches!(err, GraphicsError::PipelineFailed { .. }),
+                "a link-time rejection is PipelineFailed, got {err:?}"
+            );
+            assert!(
+                err.to_string().contains("does not have enough components"),
+                "Metal's own diagnosis is surfaced: {err}"
+            );
+            assert_eq!(
+                (before.0 - after.0, before.1 - after.1),
+                (1, 1),
+                "PipelineFailed path releases exactly one +1 per function: before {before:?} after {after:?}"
+            );
+            release_objc(vs2);
+            release_objc(bad_fs);
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn compile_path_releasing_its_function_plus_ones_leaves_the_state_alive() {
+        // The ONE thing `compile_render_pipeline` relies on, stated as a
+        // test: after it releases its own +1 on each `MTLFunction`, the
+        // `MTLRenderPipelineState` is still alive and queryable. The state
+        // holds compiled IR ("a function handle … at the Metal IR level"); it
+        // does not need the function objects.
+        //
+        // Do NOT assert retainCounts across `build_pipeline_state` — they are
+        // runtime-dependent and the absolute numbers differ by device:
+        //   • production `MTLDevice`: the state does NOT retain its inputs
+        //     (counts unchanged: before (2,2) → held (2,2));
+        //   • `MTLDebugDevice` (installed by `MTL_DEBUG_LAYER=1`): it DOES
+        //     retain them for validation tracking (before (2,2) → held (3,3)).
+        // A test asserting either number fails in the other mode (in-session
+        // verify: 6/6 RED with the layer on, green with it off). Same lesson
+        // as M0 r2 — "assert deltas, not absolutes" — one level deeper: when
+        // the COUNT is runtime-dependent, assert the PROPERTY, not the count.
         let Some(rig) = Rig::new() else { return };
         let device = rig.device.raw_device();
         unsafe {
@@ -1612,41 +1740,43 @@ struct Fin { @location(0) col: vec3<f32> }
                 .expect("vertex function");
             let fs = compile_function(device, "fs_main", TRIANGLE_FS, naga::ShaderStage::Fragment)
                 .expect("fragment function");
-            // Test-side aliases (+1 each) so both outlive the releases below.
+            // Test-side alias (+1 each) so both outlive the compile-path release.
             let _: () = msg_send![obj(vs), retain];
             let _: () = msg_send![obj(fs), retain];
             let count = |p: *mut c_void| -> u64 {
                 let n: u64 = msg_send![obj(p), retainCount];
                 n
             };
-            let before = (count(vs), count(fs));
 
             let state =
                 build_pipeline_state(device, vs, fs, &triangle_bindings(), &triangle_config())
                     .expect("pipeline state");
-            // `setVertexFunction:`/`setFragmentFunction:` are `strong`: the
-            // state holds its own reference on each function.
             let held = (count(vs), count(fs));
-            assert_eq!(
-                (held.0 - before.0, held.1 - before.1),
-                (1, 1),
-                "the pipeline state retains its functions: before {before:?} held {held:?}"
-            );
 
             // Exactly what `compile_render_pipeline` does with its +1s.
             release_objc(vs);
             release_objc(fs);
             let after = (count(vs), count(fs));
+            // PROPERTY: each function dropped by exactly one and is still
+            // alive (held at least by the test alias) — i.e. the compile
+            // path released exactly its own reference, no more.
             assert_eq!(
                 (held.0 - after.0, held.1 - after.1),
                 (1, 1),
-                "the compile path releases its own function +1s while the state is alive: \
-                 held {held:?} after {after:?}"
+                "the compile path releases exactly its own function +1s: held {held:?} after {after:?}"
             );
-
-            // Still alive (alias + state) — release the aliases and the state.
+            assert!(
+                after.0 >= 1 && after.1 >= 1,
+                "both functions outlive the compile-path release via the alias: {after:?}"
+            );
+            // PROPERTY: the state is self-contained — it outlives the functions.
             release_objc(vs);
             release_objc(fs);
+            let n: u64 = msg_send![obj(state), retainCount];
+            assert!(
+                n >= 1,
+                "state is alive after its functions are gone (retainCount {n})"
+            );
             release_objc(state);
         }
     }
