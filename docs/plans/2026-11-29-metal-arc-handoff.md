@@ -106,6 +106,62 @@ differently, but each must be satisfied and *tested*:
    lifecycle: one encoder live at a time, `Frame` grants exclusivity,
    present commits. Do not invent locks you don't need; document why.
 
+### Learned on the Metal side (M0–M1′; add to this list, do not relearn)
+
+6. **"Probed" means observed, and the object model is not the enum table.**
+   M1′'s contract verified every enum constant against the headers and
+   then wrote the factories/properties/selectors from memory under the same
+   "probed" heading — five of them were wrong (`setAttributeIndex:` does
+   not exist; the layout/attribute descriptors have no class factories and
+   are vended by their arrays; `cullMode` is render-encoder state, not
+   pipeline state; `inputPrimitiveTopology` takes `MTLPrimitiveTopologyClass`,
+   not `MTLPrimitiveType`; class factories are +0). Each would have crashed
+   or silently no-op'd. **Every selector and property the contract names
+   gets grepped out of the header before it is called a fact.** The
+   generation dispatch caught them by probing and stopping — which is the
+   contract's own instruction — but the contract should not have needed it.
+
+7. **Retain counts are runtime-dependent under the debug layer.** The same
+   `build_pipeline_state` call leaves `MTLFunction` retainCounts unchanged
+   on the production `MTLDevice` and +1 on each under `MTLDebugDevice`
+   (`MTL_DEBUG_LAYER=1`, which the gate sets). A test asserting a count
+   across a build fails in exactly one of the two modes. M0 r2 taught
+   "assert deltas, not absolutes"; this is the next level: **when the count
+   is runtime-dependent, assert the PROPERTY the product relies on**
+   (the compile path releases exactly its own +1; the functions survive via
+   an alias; the state outlives the functions) — never a count across a
+   LIVE build. Exact deltas ARE observable on the success path too, with
+   the right order (M1′ review r1 P2 → r2 P3): **release the returned state
+   first** — that removes the debug device's ownership of the inputs — then
+   exactly one reference per function must remain (yours), in both modes.
+   Measure after the state is gone, never while it is alive.
+
+8. **A leak with no external observable is an untested leak.** Each
+   `compile_render_pipeline` call mints a fresh library + functions, so
+   leaking them passed 47/47 — found only by mutation (M1′ in-session
+   verify). The fix is the M0 D1 pattern one level down: factor the owning
+   step into a function whose contract is "consumes these +1s on every
+   path" (`state_from_plus_one_functions`), so a test can hand it aliases
+   it controls. **Every ownership transfer gets a function boundary a test
+   can stand on.** And run the mutation before believing the test.
+
+9. **A test that stops executing looks like a passing suite.** Replacing a
+   test's body can swallow its `#[test]`/`#[serial]` (M1′ verify: one test
+   silently vanished; clippy's "never used" caught it). **Count `#[test]`
+   explicitly after any edit to a test module**; a green run with the
+   wrong count is a RED.
+
+10. **`vulkan.rs` is invisible to every local gate on Hantaro** (not
+    compiled on macOS in any config). The Phase A r1 P2 existed only in a
+    config no local command could see. Any PR touching that file adds
+    `cargo clippy --all-targets --features vulkan,metal --target
+    x86_64-unknown-linux-gnu -- -D warnings` to its local gate.
+
+11. **Reports are not results.** Both M0 and M1′ generation dispatches
+    reported green on trees that were not (M1′: one test failed 6/6 on the
+    committed HEAD). The in-session verify re-runs every gate command and
+    every mutation itself; the generator's report is a list of claims.
+
 ## Verification discipline (this is the house style — keep it)
 
 - **Metal API validation**: `MTL_SHADER_VALIDATION=1` and Metal API

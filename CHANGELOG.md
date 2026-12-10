@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — Metal backend, M1′ (pipeline compile + vertex buffers)
+
+- **`compile_render_pipeline` on Metal** — WGSL → MSL via naga (the entry
+  point travels through `PipelineOptions`, which is what emits `[[vertex]]`/
+  `[[fragment]]` and the identity `[[attribute(N)]]` mapping), one
+  `MTLLibrary`/`MTLFunction` per stage, and an `MTLRenderPipelineState` whose
+  vertex descriptor comes from the bindings — never from naga's padded
+  internal struct. `PipelineConfig` with depth or blend is **rejected** with
+  `InvalidArgument` (M2′), never silently ignored.
+- **`create_buffer` on Metal** — `MTLStorageModeShared` (`options: 0`),
+  copied on create, length exactly the payload (no 4-byte rounding: a
+  one-byte buffer really is one byte, probed).
+- **One validation module, both backends** — the exact-set location check,
+  the draw-arity rules, and the stride rule are the same functions in
+  `src/reflect.rs`; Metal enforces them before any GPU work, so the rule
+  cannot drift between APIs. Metal's message states the rule as ours (the
+  exact-set match is stricter than VUID-07904).
+- **`MTL_SHADER_VALIDATION=1`** joins `MTL_DEBUG_LAYER=1` in the macOS CI
+  job: a pipeline that compiles but logs a validation finding is not done.
+
 ### Fixed — per-image present semaphores retire the 00067 latency race
 
 - **One binary `render_finished` semaphore per swapchain image** (was a

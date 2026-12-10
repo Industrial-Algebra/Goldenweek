@@ -72,6 +72,8 @@ jobs:
       # The dedicated hardware job must never pass without touching a real
       # Metal device: device-init failures hard-fail instead of skipping.
       GOLDENWEEK_REQUIRE_METAL: "1"
+      MTL_DEBUG_LAYER: "1"
+      MTL_SHADER_VALIDATION: "1"
     steps:
       - uses: actions/checkout@v4
       - name: Fleet PATH (nix profiles)

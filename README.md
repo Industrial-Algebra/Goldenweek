@@ -38,7 +38,7 @@ Every example *verifies itself* by pixel readback (ADR 0002) — no
 |---|---|---|
 | *(default: none)* | trait + opaque handles + `NoBackendStub` — every operation returns `NoBackend` | all |
 | `vulkan` | the complete Vulkan backend (via `ash` FFI over the shared Zunesha device) | Linux, Windows |
-| `metal` | 🚧 M0 landed — frame loop + verified readback; pipelines/draw M1′–M2′ | macOS |
+| `metal` | 🚧 M0–M1′ landed — frame loop + verified readback, pipeline compile + vertex buffers; draw M2′ | macOS |
 
 The zero-copy import seam requires **zunesha ≥ 0.3** (substrate-side
 `owns_buffer` provenance check).
@@ -111,7 +111,7 @@ out of a bridge — see [Architecture](#architecture) and
 
 | Backend | Platform | Feature | Status |
 |---|---|---|---|
-| Metal | macOS (Apple Silicon) | `metal` | 🚧 M0: frame loop + verified readback; pipelines/draw pending (M1′–M2′) |
+| Metal | macOS (Apple Silicon) | `metal` | 🚧 M1′: pipeline compile + vertex buffers (`MTL_SHADER_VALIDATION=1` clean); draw pending (M2′) |
 | Vulkan | Linux, Windows | `vulkan` | ✅ v0.1 — swapchain, pipeline, draw, verified readback |
 | Stub | Any | (none) | ✅ `NoBackendStub` — safe fallback |
 
