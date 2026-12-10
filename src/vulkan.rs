@@ -6307,4 +6307,423 @@ fn vs_main(input: Input) -> VOut {
             other => panic!("expected ImportRejected, got {other:?}"),
         }
     }
+
+    // ── M3′: indexed drawing (the M3 follow-on) ─────────────────────
+
+    /// Full-viewport quad (triangle list): four SHARED vertices — the
+    /// sprite shape indexed drawing exists for.
+    const INDEXED_QUAD: [f32; 8] = [
+        -1.0, -1.0, // 0: bottom-left
+        1.0, -1.0, // 1: bottom-right
+        -1.0, 1.0, // 2: top-left
+        1.0, 1.0, // 3: top-right
+    ];
+
+    /// The six triangle-list indices over [`INDEXED_QUAD`] — two triangles
+    /// sharing the 0–1–2–3 vertex set (the 4-vertices/6-indices quad).
+    const QUAD_INDICES_U16: [u16; 6] = [0, 1, 2, 2, 1, 3];
+
+    /// The same six indices as `u32`.
+    const QUAD_INDICES_U32: [u32; 6] = [0, 1, 2, 2, 1, 3];
+
+    /// Two per-instance x offsets (`[dx, dy]`, 8-byte stride): the indexed
+    /// quad (x ∈ [0, 0.5]) lands at x ∈ [-0.75, -0.25] and [0.25, 0.75]
+    /// with a visible gap over the origin.
+    const TWO_INSTANCE_OFFSETS: [f32; 4] = [-0.75, 0.0, 0.25, 0.0];
+
+    /// Left half of the viewport (`x ∈ [-1, 0]`), every vertex carrying the
+    /// UV of the atlas's TOP-LEFT texel centre.
+    const LEFT_HALF_UV: [f32; 16] = [
+        -1.0, -1.0, 0.25, 0.25, //
+        0.0, -1.0, 0.25, 0.25, //
+        -1.0, 1.0, 0.25, 0.25, //
+        0.0, 1.0, 0.25, 0.25, //
+    ];
+
+    /// Right half of the viewport (`x ∈ [0, 1]`), every vertex carrying the
+    /// UV of the atlas's TOP-RIGHT texel centre.
+    const RIGHT_HALF_UV: [f32; 16] = [
+        0.0, -1.0, 0.75, 0.25, //
+        1.0, -1.0, 0.75, 0.25, //
+        0.0, 1.0, 0.75, 0.25, //
+        1.0, 1.0, 0.75, 0.25, //
+    ];
+
+    /// The triangle-list index range the quad fixtures use (fresh offset 0,
+    /// six `u16` indices).
+    fn quad_range_u16() -> crate::IndexRange {
+        crate::IndexRange {
+            ty: crate::IndexType::U16,
+            offset: 0,
+            count: 6,
+        }
+    }
+
+    /// M3′ test 1 (RED first): the 4-vertex/6-index quad draws by index alone
+    /// — the readback is FULL coverage (every pixel magenta), so a dropped or
+    /// mis-bound index buffer cannot pass.
+    #[test]
+    #[serial]
+    fn draw_indexed_renders_quad() {
+        let Some(ctx) = rig() else { return };
+        let backend = ctx.backend();
+        let pipeline = backend
+            .compile_render_pipeline(
+                "vs_main",
+                crate::kernels::FLAT_TRIANGLE_VERT,
+                "fs_main",
+                crate::kernels::FLAT_TRIANGLE_FRAG,
+                &flat_config(),
+            )
+            .expect("pipeline");
+        let vb = backend.create_buffer(&INDEXED_QUAD).expect("vertex buffer");
+        let ib = backend
+            .create_buffer(&QUAD_INDICES_U16)
+            .expect("index buffer");
+
+        let mut frame = backend.acquire_frame().expect("acquire");
+        backend
+            .draw_indexed(&mut frame, &pipeline, &vb, &ib, quad_range_u16())
+            .expect("draw_indexed");
+        let pixels = backend.read_pixels(&frame).expect("read_pixels");
+        backend.present(frame).expect("present");
+
+        let w = backend.extent().width as usize;
+        let h = backend.extent().height as usize;
+        let magenta = readback_texel(&backend, [255, 0, 255, 255]);
+        let magenta_count = pixels.chunks_exact(4).filter(|c| c[0..4] == magenta).count();
+        println!("indexed quad: {magenta_count} / {} pixels magenta", w * h);
+        assert_eq!(
+            magenta_count,
+            w * h,
+            "the indexed full-viewport quad must cover every pixel"
+        );
+    }
+
+    /// M3′ test 2: the same quad with `u32` indices — pins the index-type
+    /// mapping (a `u16` bind over `u32` data reads garbage and fails the
+    /// coverage assertion).
+    #[test]
+    #[serial]
+    fn draw_indexed_u32_renders_quad() {
+        let Some(ctx) = rig() else { return };
+        let backend = ctx.backend();
+        let pipeline = backend
+            .compile_render_pipeline(
+                "vs_main",
+                crate::kernels::FLAT_TRIANGLE_VERT,
+                "fs_main",
+                crate::kernels::FLAT_TRIANGLE_FRAG,
+                &flat_config(),
+            )
+            .expect("pipeline");
+        let vb = backend.create_buffer(&INDEXED_QUAD).expect("vertex buffer");
+        let ib = backend
+            .create_buffer(&QUAD_INDICES_U32)
+            .expect("u32 index buffer");
+
+        let mut frame = backend.acquire_frame().expect("acquire");
+        backend
+            .draw_indexed(
+                &mut frame,
+                &pipeline,
+                &vb,
+                &ib,
+                crate::IndexRange {
+                    ty: crate::IndexType::U32,
+                    offset: 0,
+                    count: 6,
+                },
+            )
+            .expect("draw_indexed (u32)");
+        let pixels = backend.read_pixels(&frame).expect("read_pixels");
+        backend.present(frame).expect("present");
+
+        let w = backend.extent().width as usize;
+        let h = backend.extent().height as usize;
+        let magenta = readback_texel(&backend, [255, 0, 255, 255]);
+        let magenta_count = pixels.chunks_exact(4).filter(|c| c[0..4] == magenta).count();
+        assert_eq!(
+            magenta_count,
+            w * h,
+            "the u32-indexed full-viewport quad must cover every pixel"
+        );
+    }
+
+    /// M3′ test 3: one indexed call, two instances — the shared 4+6 geometry
+    /// lands at both per-instance offsets, and the gap between them stays the
+    /// clear colour.
+    #[test]
+    #[serial]
+    fn draw_indexed_instanced_two_instances() {
+        let Some(ctx) = rig() else { return };
+        let backend = ctx.backend();
+        let config = PipelineConfig {
+            topology: Topology::TriangleList,
+            ..instanced_transform_config()
+        };
+        let pipeline = backend
+            .compile_render_pipeline(
+                "vs_main",
+                INSTANCED_VERT,
+                "fs_main",
+                crate::kernels::FLAT_TRIANGLE_FRAG,
+                &config,
+            )
+            .expect("indexed instanced pipeline");
+        let vb = backend.create_buffer(&UNIT_QUAD).expect("vertex buffer");
+        let instances = backend
+            .create_buffer(&TWO_INSTANCE_OFFSETS)
+            .expect("instance buffer");
+        let ib = backend
+            .create_buffer(&QUAD_INDICES_U16)
+            .expect("index buffer");
+
+        let mut frame = backend.acquire_frame().expect("acquire");
+        backend
+            .draw_indexed_instanced(
+                &mut frame,
+                &pipeline,
+                &vb,
+                &instances,
+                &ib,
+                quad_range_u16(),
+                2,
+            )
+            .expect("draw_indexed_instanced");
+        let pixels = backend.read_pixels(&frame).expect("read_pixels");
+        backend.present(frame).expect("present");
+
+        let w = backend.extent().width as usize;
+        let h = backend.extent().height as usize;
+        let magenta = readback_texel(&backend, [255, 0, 255, 255]);
+        for ndc in [-0.5f32, 0.5] {
+            let p = pixel_at(&pixels, w, ndc_x(ndc, w), h / 2);
+            assert_eq!(
+                p, magenta,
+                "the indexed instance quad at NDC x={ndc} must be magenta, got {p:?}"
+            );
+        }
+        let gap = pixel_at(&pixels, w, ndc_x(0.0, w), h / 2);
+        assert!(
+            gap[0] == gap[1] && gap[1] == gap[2] && (24..=28).contains(&gap[0]),
+            "the gap between the instances must still be the 0.1 gray clear, got {gap:?}"
+        );
+    }
+
+    /// M3′ test 4: two indexed TEXTURED draws over one atlas, each sampling a
+    /// distinct texel quadrant — the indexed path plus the per-draw descriptor
+    /// set bind (set 0 must be re-bound for the second draw).
+    #[test]
+    #[serial]
+    fn draw_indexed_textured_quads() {
+        let Some(ctx) = rig() else { return };
+        let backend = ctx.backend();
+        let config = PipelineConfig {
+            topology: Topology::TriangleList,
+            ..textured_config()
+        };
+        let pipeline = backend
+            .compile_render_pipeline(
+                "vs_main",
+                TEXTURED_VERT,
+                "fs_main",
+                TEXTURED_FRAG,
+                &config,
+            )
+            .expect("indexed textured pipeline");
+        let texture = backend
+            .create_texture(
+                &crate::TextureDesc {
+                    width: 2,
+                    height: 2,
+                },
+                &QUAD_TEXELS,
+                crate::FilterMode::Nearest,
+            )
+            .expect("create_texture");
+        let left = backend.create_buffer(&LEFT_HALF_UV).expect("left vb");
+        let right = backend.create_buffer(&RIGHT_HALF_UV).expect("right vb");
+        let ib = backend
+            .create_buffer(&QUAD_INDICES_U16)
+            .expect("index buffer");
+
+        let mut frame = backend.acquire_frame().expect("acquire");
+        backend
+            .draw_indexed_textured(
+                &mut frame,
+                &pipeline,
+                &left,
+                &ib,
+                quad_range_u16(),
+                &texture,
+            )
+            .expect("draw_indexed_textured (left)");
+        backend
+            .draw_indexed_textured(
+                &mut frame,
+                &pipeline,
+                &right,
+                &ib,
+                quad_range_u16(),
+                &texture,
+            )
+            .expect("draw_indexed_textured (right)");
+        let pixels = backend.read_pixels(&frame).expect("read_pixels");
+        backend.present(frame).expect("present");
+
+        let w = backend.extent().width as usize;
+        let h = backend.extent().height as usize;
+        let left_px = pixel_at(&pixels, w, w / 4, h / 2);
+        let right_px = pixel_at(&pixels, w, 3 * w / 4, h / 2);
+        println!("indexed atlas: left={left_px:?} right={right_px:?}");
+        assert_eq!(
+            left_px,
+            readback_texel(&backend, [255, 0, 0, 255]),
+            "the left indexed quad must sample the atlas's red texel"
+        );
+        assert_eq!(
+            right_px,
+            readback_texel(&backend, [0, 255, 0, 255]),
+            "the right indexed quad must sample the atlas's green texel"
+        );
+    }
+
+    /// M3′ test 5a: an index offset that is not a multiple of the index type's
+    /// size is refused before any Vulkan command.
+    #[test]
+    #[serial]
+    fn draw_indexed_rejects_misaligned_offset() {
+        let Some(ctx) = rig() else { return };
+        let backend = ctx.backend();
+        let pipeline = backend
+            .compile_render_pipeline(
+                "vs_main",
+                crate::kernels::FLAT_TRIANGLE_VERT,
+                "fs_main",
+                crate::kernels::FLAT_TRIANGLE_FRAG,
+                &flat_config(),
+            )
+            .expect("pipeline");
+        let vb = backend.create_buffer(&INDEXED_QUAD).expect("vertex buffer");
+        let ib = backend
+            .create_buffer(&QUAD_INDICES_U16)
+            .expect("index buffer");
+        let mut frame = backend.acquire_frame().expect("acquire");
+        for (ty, offset) in [(crate::IndexType::U16, 1u32), (crate::IndexType::U32, 2)] {
+            let err = backend
+                .draw_indexed(
+                    &mut frame,
+                    &pipeline,
+                    &vb,
+                    &ib,
+                    crate::IndexRange {
+                        ty,
+                        offset,
+                        count: 3,
+                    },
+                )
+                .expect_err("a misaligned index offset must be rejected");
+            assert!(
+                matches!(err, GraphicsError::InvalidDraw { .. }),
+                "expected InvalidDraw for {ty:?} offset {offset}, got {err:?}"
+            );
+        }
+    }
+
+    /// M3′ test 5b: an index range that runs past the end of the index buffer
+    /// is refused before any Vulkan command.
+    #[test]
+    #[serial]
+    fn draw_indexed_rejects_index_overrun() {
+        let Some(ctx) = rig() else { return };
+        let backend = ctx.backend();
+        let pipeline = backend
+            .compile_render_pipeline(
+                "vs_main",
+                crate::kernels::FLAT_TRIANGLE_VERT,
+                "fs_main",
+                crate::kernels::FLAT_TRIANGLE_FRAG,
+                &flat_config(),
+            )
+            .expect("pipeline");
+        let vb = backend.create_buffer(&INDEXED_QUAD).expect("vertex buffer");
+        let ib = backend
+            .create_buffer(&QUAD_INDICES_U16)
+            .expect("index buffer");
+        let mut frame = backend.acquire_frame().expect("acquire");
+        // 12 bytes of indices: u16 offset 8 + 6 indices = 20; u32 count 4 = 16.
+        for (ty, offset, count) in [(crate::IndexType::U16, 8u32, 6u32), (crate::IndexType::U32, 0, 4)] {
+            let err = backend
+                .draw_indexed(
+                    &mut frame,
+                    &pipeline,
+                    &vb,
+                    &ib,
+                    crate::IndexRange {
+                        ty,
+                        offset,
+                        count,
+                    },
+                )
+                .expect_err("an index range past the buffer end must be rejected");
+            assert!(
+                matches!(err, GraphicsError::InvalidDraw { .. }),
+                "expected InvalidDraw for {ty:?} offset {offset} count {count}, got {err:?}"
+            );
+        }
+    }
+
+    /// M3′ test 5c: a zero-index draw records no work and is refused.
+    #[test]
+    #[serial]
+    fn draw_indexed_rejects_zero_indices() {
+        let Some(ctx) = rig() else { return };
+        let backend = ctx.backend();
+        let pipeline = backend
+            .compile_render_pipeline(
+                "vs_main",
+                crate::kernels::FLAT_TRIANGLE_VERT,
+                "fs_main",
+                crate::kernels::FLAT_TRIANGLE_FRAG,
+                &flat_config(),
+            )
+            .expect("pipeline");
+        let vb = backend.create_buffer(&INDEXED_QUAD).expect("vertex buffer");
+        let ib = backend
+            .create_buffer(&QUAD_INDICES_U16)
+            .expect("index buffer");
+        let mut frame = backend.acquire_frame().expect("acquire");
+        let err = backend
+            .draw_indexed(
+                &mut frame,
+                &pipeline,
+                &vb,
+                &ib,
+                crate::IndexRange {
+                    ty: crate::IndexType::U16,
+                    offset: 0,
+                    count: 0,
+                },
+            )
+            .expect_err("index count == 0 must be rejected");
+        assert!(
+            matches!(err, GraphicsError::InvalidDraw { .. }),
+            "expected InvalidDraw, got {err:?}"
+        );
+    }
+
+    /// M3′ test 6: the index-type mapping (the `to_vk_input_rate` precedent).
+    /// Device-free — this is a pure mapping.
+    #[test]
+    fn index_type_maps_to_vulkan_index_type() {
+        assert_eq!(
+            to_vk_index_type(crate::IndexType::U16),
+            vk::IndexType::UINT16
+        );
+        assert_eq!(
+            to_vk_index_type(crate::IndexType::U32),
+            vk::IndexType::UINT32
+        );
+    }
 }

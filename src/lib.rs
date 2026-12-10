@@ -915,6 +915,11 @@ mod tests {
             len: 0,
             drop_fn: noop_drop,
         };
+        let indices = GpuBuffer {
+            raw: std::ptr::null_mut(),
+            len: 0,
+            drop_fn: noop_drop,
+        };
         let texture = Texture {
             raw: std::ptr::null_mut(),
             width: 1,
@@ -936,6 +941,34 @@ mod tests {
         assert!(matches!(
             stub.draw_instanced_textured(
                 &mut frame, &pipeline, &vertices, &instances, 3, 2, &texture
+            ),
+            Err(GraphicsError::NoBackend)
+        ));
+        // M3′: the indexed half of the family is total on the stub too.
+        let index = IndexRange {
+            ty: IndexType::U16,
+            offset: 0,
+            count: 6,
+        };
+        assert!(matches!(
+            stub.draw_indexed(&mut frame, &pipeline, &vertices, &indices, index),
+            Err(GraphicsError::NoBackend)
+        ));
+        assert!(matches!(
+            stub.draw_indexed_textured(
+                &mut frame, &pipeline, &vertices, &indices, index, &texture
+            ),
+            Err(GraphicsError::NoBackend)
+        ));
+        assert!(matches!(
+            stub.draw_indexed_instanced(
+                &mut frame, &pipeline, &vertices, &instances, &indices, index, 2
+            ),
+            Err(GraphicsError::NoBackend)
+        ));
+        assert!(matches!(
+            stub.draw_indexed_instanced_textured(
+                &mut frame, &pipeline, &vertices, &instances, &indices, index, 2, &texture
             ),
             Err(GraphicsError::NoBackend)
         ));
